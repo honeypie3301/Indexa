@@ -9,6 +9,7 @@ import { buildMarkdownReport, defaultReportBase, downloadTextFile } from './repo
 import type { RecentWorldRecord } from './recentWorlds';
 import type { DiscoveredWorld } from './saveDiscovery';
 import type { DroppedSavePayload } from './scanner/dropEntries';
+import { isTauriApp } from './desktopBridge';
 import { isDesktopBridge } from './scannerBridge';
 import type { ResolvedMod } from './types';
 import { useSaveScanner } from './useSaveScanner';
@@ -31,6 +32,7 @@ function readInitialTone(): PreviewTone {
 
 function readInitialRoute(): Route {
   if (typeof window === 'undefined') return 'landing';
+  if (isTauriApp()) return 'app';
   const params = new URLSearchParams(window.location.search);
   if (params.get('autostart') === '1') return 'app';
   return window.location.hash.startsWith('#/app') ? 'app' : 'landing';
@@ -97,6 +99,7 @@ export default function App() {
   }, [tone]);
 
   useEffect(() => {
+    if (isTauriApp()) return;
     const onHashChange = () => {
       if (window.location.hash.startsWith('#/app')) {
         setRoute('app');
@@ -109,6 +112,7 @@ export default function App() {
   }, []);
 
   const navigate = useCallback((next: Route) => {
+    if (isTauriApp() && next === 'landing') return;
     setRoute(next);
     window.location.hash = next === 'app' ? '#/app' : '#/';
   }, []);
@@ -139,8 +143,14 @@ export default function App() {
   }, [startScan]);
 
   const handlePickZip = useCallback(() => {
+    if (isTauriApp()) {
+      setSelectedIds(new Set());
+      setFocusedModId(null);
+      void startScan({ kind: 'native-zip' });
+      return;
+    }
     zipInputRef.current?.click();
-  }, []);
+  }, [startScan]);
 
   const handleDropFiles = useCallback(
     (files: FileList) => {
@@ -423,7 +433,7 @@ export default function App() {
         }}
       />
 
-      {route === 'landing' ? (
+      {!isTauriApp() && route === 'landing' ? (
         <LandingView
           onOpenApp={() => navigate('app')}
           onOpenDesktopInfo={() => setDesktopInfoOpen(true)}
@@ -476,7 +486,7 @@ export default function App() {
         />
       ) : null}
 
-      {desktopInfoOpen ? (
+      {!isTauriApp() && desktopInfoOpen ? (
         <DesktopInfoDialog
           onOpenWebApp={() => navigate('app')}
           onClose={() => setDesktopInfoOpen(false)}

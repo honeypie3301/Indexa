@@ -14,8 +14,10 @@ import {
   supportsDirectoryPicker,
   type DiscoveredWorld,
 } from './saveDiscovery';
+import { trimNativeMemory } from './desktopBridge';
 import {
   pickAndScanNativeSave,
+  pickAndScanNativeZip,
   scanDemoWorld,
   scanFileList,
   scanSaveEntries,
@@ -38,6 +40,7 @@ const IDLE_PROGRESS: ScanProgressEvent = {
 export type ScanSource =
   | { kind: 'demo' }
   | { kind: 'native' }
+  | { kind: 'native-zip' }
   | { kind: 'zip'; file: File }
   | { kind: 'files'; files: FileList | File[] }
   | { kind: 'entries'; entries: SaveFileEntry[]; folderName?: string }
@@ -61,7 +64,16 @@ export function useSaveScanner() {
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    const onIdleBlur = () => {
+      if (document.hidden || !document.hasFocus()) {
+        trimNativeMemory();
+      }
+    };
+    window.addEventListener('blur', onIdleBlur);
+    document.addEventListener('visibilitychange', onIdleBlur);
     return () => {
+      window.removeEventListener('blur', onIdleBlur);
+      document.removeEventListener('visibilitychange', onIdleBlur);
       abortRef.current?.abort();
     };
   }, []);
@@ -155,6 +167,14 @@ export function useSaveScanner() {
           result = await scanDemoWorld(bridgeOptions);
         } else if (source.kind === 'native') {
           const native = await pickAndScanNativeSave(bridgeOptions);
+          if (native.cancelled || !native.result) {
+            setStatus('idle');
+            setProgress(IDLE_PROGRESS);
+            return;
+          }
+          result = native.result;
+        } else if (source.kind === 'native-zip') {
+          const native = await pickAndScanNativeZip(bridgeOptions);
           if (native.cancelled || !native.result) {
             setStatus('idle');
             setProgress(IDLE_PROGRESS);

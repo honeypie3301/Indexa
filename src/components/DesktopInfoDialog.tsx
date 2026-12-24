@@ -18,7 +18,7 @@ export function DesktopInfoDialog({ onOpenWebApp, onClose }: DesktopInfoDialogPr
       const outcome = await downloadWindowsLauncherBat();
       setStatus(
         outcome === 'saved'
-          ? 'Saved build_indexa.bat. Double-click it anywhere on Windows to build Indexa.exe.'
+          ? 'Saved build_indexa_tauri.bat. Double-click it anywhere on Windows to build Indexa.exe.'
           : null
       );
     } catch (err) {
@@ -53,13 +53,13 @@ export function DesktopInfoDialog({ onOpenWebApp, onClose }: DesktopInfoDialogPr
         </div>
         <div className="p-4 space-y-3 text-xs leading-relaxed text-neutral-300">
           <p>
-            Download <code className="font-mono text-neutral-100">build_indexa.bat</code> — a standalone, self-contained Windows builder modeled on Quota. It embeds the full Rust source tree and sharp monochrome <code className="font-mono text-neutral-100">I</code> icons (<code className="font-mono text-neutral-100">PerMonitorV2</code> DPI manifest + classic BMP/PNG <code className="font-mono text-neutral-100">.ico</code>), installs Rust/MSVC tools if needed, and outputs native <code className="font-mono text-neutral-100">Indexa.exe</code> into your Downloads folder.
+            Download <code className="font-mono text-neutral-100">build_indexa_tauri.bat</code> — a standalone, self-contained Windows builder that embeds the full React UI and Rust scanner source tree, installs Node.js / Rust / MSVC tools if needed, and outputs <code className="font-mono text-neutral-100">Indexa.exe</code> into your Downloads folder.
           </p>
           <p>
-            Runs natively via <code className="font-mono text-neutral-100">eframe</code>/<code className="font-mono text-neutral-100">egui</code> with zero Microsoft Edge or WebView2 processes — Task Manager shows <code className="font-mono text-neutral-100">Indexa.exe</code> directly.
+            Built with <code className="font-mono text-neutral-100">Tauri v2</code> + Windows WebView2 for a 1:1 UI match with the web app, native multi-threaded Rust scanning speed, and automatic memory trimming when unfocused or idle.
           </p>
           <pre className="border border-neutral-800 bg-neutral-950 p-2.5 font-mono text-[11px] text-neutral-200 overflow-x-auto">
-            python3 scripts/sync_launcher.py   # refresh .bat after edits
+            python3 scripts/sync_launcher_tauri.py   # refresh .bat after edits
           </pre>
           {status ? <p className="font-mono text-[11px] text-neutral-200">{status}</p> : null}
           <div className="pt-2 border-t border-neutral-900 flex flex-wrap items-center justify-end gap-2">
@@ -70,7 +70,7 @@ export function DesktopInfoDialog({ onOpenWebApp, onClose }: DesktopInfoDialogPr
               className="h-8 px-3 border border-white bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-40 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" strokeWidth={1.6} />
-              <span>Download build_indexa.bat</span>
+              <span>Download build_indexa_tauri.bat</span>
             </button>
             <button
               type="button"

@@ -1,8 +1,14 @@
-import type { SaveFileEntry } from './types';
+import type { SaveFileEntry, ScanProgressEvent, ScanResult } from './types';
+
+interface TauriInternals {
+  invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  transformCallback?: (callback: (payload: unknown) => void, once?: boolean) => number;
+}
 
 interface DesktopWindow extends Window {
   __INDEXA_DESKTOP__?: boolean;
   __INDEXA_TOKEN__?: string;
+  __TAURI_INTERNALS__?: TauriInternals;
 }
 
 interface NativePickSaveResponse {
@@ -11,7 +17,14 @@ interface NativePickSaveResponse {
   files?: Array<{ path: string; size: number }>;
 }
 
+export function isTauriApp(): boolean {
+  return typeof window !== 'undefined' && Boolean((window as DesktopWindow).__TAURI_INTERNALS__);
+}
+
 export function isDesktopApp(): boolean {
+  if (isTauriApp()) {
+    return true;
+  }
   if (typeof window !== 'undefined' && (window as DesktopWindow).__INDEXA_DESKTOP__ === true) {
     return true;
   }
@@ -21,6 +34,68 @@ export function isDesktopApp(): boolean {
 export function getDesktopToken(): string {
   if (typeof window === 'undefined') return '';
   return (window as DesktopWindow).__INDEXA_TOKEN__ ?? '';
+}
+
+export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const internals = (window as DesktopWindow).__TAURI_INTERNALS__;
+  if (!internals) {
+    throw new Error('Tauri runtime is not available.');
+  }
+  return internals.invoke<T>(cmd, args);
+}
+
+export async function tauriListen<T>(
+  event: string,
+  handler: (payload: T) => void
+): Promise<() => void> {
+  const internals = (window as DesktopWindow).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.transformCallback !== 'function') {
+    return () => {};
+  }
+  const callbackId = internals.transformCallback((ev: unknown) => {
+    const wrapped = ev as { payload?: T };
+    if (wrapped && 'payload' in wrapped && wrapped.payload !== undefined) {
+      handler(wrapped.payload);
+    } else {
+      handler(ev as T);
+    }
+  });
+  try {
+    const eventId = await internals.invoke<number>('plugin:event|listen', {
+      event,
+      target: { kind: 'Any' },
+      handler: callbackId,
+    });
+    return () => {
+      void internals.invoke('plugin:event|unlisten', { event, eventId }).catch(() => {});
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export function trimNativeMemory(): void {
+  if (!isTauriApp()) return;
+  void tauriInvoke('trim_memory').catch(() => {});
+}
+
+export async function tauriPickAndScan(
+  mode: 'folder' | 'zip',
+  onProgress?: (event: ScanProgressEvent) => void
+): Promise<{ cancelled: boolean; result?: ScanResult }> {
+  const unlisten = onProgress
+    ? await tauriListen<ScanProgressEvent>('scan-progress', onProgress)
+    : () => {};
+  try {
+    const cmd = mode === 'zip' ? 'pick_and_scan_zip' : 'pick_and_scan_save';
+    const res = await tauriInvoke<ScanResult | null>(cmd);
+    if (!res) {
+      return { cancelled: true };
+    }
+    return { cancelled: false, result: res };
+  } finally {
+    unlisten();
+  }
 }
 
 export async function pickNativeSaveFolder(): Promise<{

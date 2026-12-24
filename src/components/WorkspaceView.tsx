@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { SharpCheckbox, SharpSelect, type SelectOption } from './Controls';
 import { ReportDocument, type PreviewTone } from './ReportDocument';
+import { isTauriApp } from '../desktopBridge';
 import type { RecentWorldRecord } from '../recentWorlds';
 import type { DiscoveredWorld } from '../saveDiscovery';
 import { captureDataTransferResolver, type DroppedSavePayload } from '../scanner/dropEntries';
@@ -350,21 +351,29 @@ export function WorkspaceView({
       >
         <header className="border-b border-neutral-800 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 bg-black shrink-0">
           <div className="flex items-center gap-4 min-w-0">
-            <button
-              type="button"
-              onClick={onReturnLanding}
-              className="font-editorial font-normal text-2xl leading-none text-white hover:text-neutral-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Indexa
-            </button>
-            <div className="flex items-center gap-3 border-l border-neutral-800 pl-3">
+            {isTauriApp() ? (
+              <span className="font-editorial font-normal text-2xl leading-none text-white whitespace-nowrap shrink-0 select-none">
+                Indexa
+              </span>
+            ) : (
               <button
                 type="button"
-                onClick={onOpenDesktopInfo}
-                className="hidden sm:inline-block text-[11px] text-neutral-400 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={onReturnLanding}
+                className="font-editorial font-normal text-2xl leading-none text-white hover:text-neutral-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Desktop Engine
+                Indexa
               </button>
+            )}
+            <div className="flex items-center gap-3 border-l border-neutral-800 pl-3">
+              {!isTauriApp() ? (
+                <button
+                  type="button"
+                  onClick={onOpenDesktopInfo}
+                  className="hidden sm:inline-block text-[11px] text-neutral-400 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Desktop Engine
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={onOpenProxySettings}
@@ -374,7 +383,7 @@ export function WorkspaceView({
                 <span>{proxyUrl ? 'Proxy Set' : 'Proxy'}</span>
               </button>
               {discoveredWorlds.length > 0 ? (
-                <div ref={savesMenuRef} className="relative">
+                <div ref={savesMenuRef} className="relative flex items-center">
                   <button
                     type="button"
                     onClick={() => {
@@ -456,7 +465,7 @@ export function WorkspaceView({
                 </div>
               ) : null}
               {recentWorlds.length > 0 ? (
-                <div ref={recentMenuRef} className="relative">
+                <div ref={recentMenuRef} className="relative flex items-center">
                   <button
                     type="button"
                     onClick={() => {

@@ -1,4 +1,4 @@
-import { isDesktopApp, pickNativeSaveFolder } from './desktopBridge';
+import { isDesktopApp, isTauriApp, pickNativeSaveFolder, tauriPickAndScan } from './desktopBridge';
 import { createDemoSaveEntries } from './scanner/demoWorld';
 import { entriesFromZipBytes, runTwoStageSaveScan } from './scanner/engine';
 import type { SaveFileEntry, ScanProgressEvent, ScanResult } from './types';
@@ -17,6 +17,9 @@ export function isDesktopBridge(): boolean {
 export async function pickAndScanNativeSave(
   options: ScannerBridgeOptions = {}
 ): Promise<{ cancelled: boolean; result?: ScanResult }> {
+  if (isTauriApp()) {
+    return tauriPickAndScan('folder', options.onProgress);
+  }
   const picked = await pickNativeSaveFolder();
   if (picked.cancelled) {
     return { cancelled: true };
@@ -24,6 +27,12 @@ export async function pickAndScanNativeSave(
   const folderName = picked.rootDir.split(/[\\/]/).filter(Boolean).pop();
   const result = await scanSaveEntries(picked.entries, { ...options, folderName });
   return { cancelled: false, result };
+}
+
+export async function pickAndScanNativeZip(
+  options: ScannerBridgeOptions = {}
+): Promise<{ cancelled: boolean; result?: ScanResult }> {
+  return tauriPickAndScan('zip', options.onProgress);
 }
 
 export async function scanSaveEntries(
