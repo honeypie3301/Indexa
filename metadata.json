@@ -1,0 +1,6 @@
+{
+  "name": "Indexa",
+  "description": "Minecraft Java 1.13+ save mod scanner and resolver that inspects level.dat, containers, chunks, biomes, and structures to recover exact mod lists with Modrinth and CurseForge links.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
