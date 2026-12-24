@@ -79,6 +79,30 @@ export function trimNativeMemory(): void {
   void tauriInvoke('trim_memory').catch(() => {});
 }
 
+export async function tauriCurseForgeSearch<T>(params: {
+  apiKey: string;
+  query: string;
+  mcVersion?: string;
+  modLoaderType?: number | null;
+}): Promise<T> {
+  return tauriInvoke<T>('curseforge_search', {
+    apiKey: params.apiKey,
+    query: params.query,
+    mcVersion: params.mcVersion ?? null,
+    modLoaderType: params.modLoaderType ?? null,
+  });
+}
+
+export function openExternalUrl(url: string): void {
+  if (isTauriApp()) {
+    void tauriInvoke('open_external_url', { url }).catch(() => {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    });
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
 export async function tauriPickAndScan(
   mode: 'folder' | 'zip',
   onProgress?: (event: ScanProgressEvent) => void

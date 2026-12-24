@@ -2951,11 +2951,13 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 flate2 = "1.0"
+open = "5.3"
 rayon = "1.10"
 rfd = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2", features = ["custom-protocol"] }
+ureq = { version = "2.10", features = ["json"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [profile.release]
@@ -3024,7 +3026,7 @@ mod scanner;
 
 use serde::Serialize;
 use std::path::PathBuf;
-use tauri::{Emitter, WindowEvent};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
 
 #[cfg(windows)]
 fn trim_process_memory() {
@@ -3286,14 +3288,123 @@ fn trim_memory() {
     trim_process_memory();
 }
 
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("Only http/https URLs are allowed.".into());
+    }
+    open::that(trimmed).map_err(|e| format!("Could not open URL: {e}"))
+}
+
+#[tauri::command]
+async fn curseforge_search(
+    api_key: String,
+    query: String,
+    mc_version: Option<String>,
+    mod_loader_type: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let key = api_key.trim().trim_matches('"').trim_matches('\'').to_string();
+    if key.is_empty() {
+        return Err("CurseForge API key is empty.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut req = ureq::get("https://api.curseforge.com/v1/mods/search")
+            .set("x-api-key", &key)
+            .set("Accept", "application/json")
+            .query("gameId", "432")
+            .query("classId", "6")
+            .query("searchFilter", &query)
+            .query("pageSize", "8");
+        if let Some(ref v) = mc_version {
+            if !v.is_empty() && v != "Unknown" {
+                req = req.query("gameVersion", v);
+            }
+        }
+        if let Some(loader) = mod_loader_type {
+            req = req.query("modLoaderType", &loader.to_string());
+        }
+        let resp = req
+            .call()
+            .map_err(|e| format!("CurseForge request failed: {e}"))?;
+        let json: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| format!("CurseForge JSON decode failed: {e}"))?;
+        Ok(json)
+    })
+    .await
+    .map_err(|e| format!("CurseForge task failed: {e}"))?
+}
+
+#[cfg(windows)]
+fn fit_window_to_work_area(window: &tauri::WebviewWindow) {
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    extern "system" {
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut Rect,
+            f_win_ini: u32,
+        ) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut wa = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa, 0) } != 0;
+    if !ok {
+        return;
+    }
+    let wa_w = (wa.right - wa.left).max(400);
+    let wa_h = (wa.bottom - wa.top).max(300);
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let pad = (16.0 * scale).round() as i32;
+    let max_w = (wa_w - pad).max(400);
+    let max_h = (wa_h - pad).max(300);
+
+    let desired_w = (1280.0 * scale).round() as i32;
+    let desired_h = (800.0 * scale).round() as i32;
+    let cur = window.outer_size().ok();
+    let cur_w = cur.map(|s| s.width as i32).unwrap_or(desired_w);
+    let cur_h = cur.map(|s| s.height as i32).unwrap_or(desired_h);
+
+    let target_w = cur_w.min(max_w).max(1);
+    let target_h = cur_h.min(max_h).max(1);
+
+    let _ = window.set_size(PhysicalSize::new(target_w as u32, target_h as u32));
+    let x = wa.left + ((wa_w - target_w) / 2).max(0);
+    let y = wa.top + ((wa_h - target_h) / 2).max(0);
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+}
+
+#[cfg(not(windows))]
+fn fit_window_to_work_area(_window: &tauri::WebviewWindow) {}
+
 fn main() {
     tauri::Builder::default()
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                fit_window_to_work_area(&window);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             pick_and_scan_save,
             pick_and_scan_zip,
             scan_native_path,
             discover_native_saves,
             trim_memory,
+            curseforge_search,
+            open_external_url,
         ])
         .on_window_event(|_window, event| {
             if let WindowEvent::Focused(false) = event {
@@ -3316,7 +3427,7 @@ import { buildMarkdownReport, defaultReportBase, downloadTextFile } from './repo
 import type { RecentWorldRecord } from './recentWorlds';
 import type { DiscoveredWorld } from './saveDiscovery';
 import type { DroppedSavePayload } from './scanner/dropEntries';
-import { isTauriApp } from './desktopBridge';
+import { isTauriApp, openExternalUrl } from './desktopBridge';
 import { isDesktopBridge } from './scannerBridge';
 import type { ResolvedMod } from './types';
 import { useSaveScanner } from './useSaveScanner';
@@ -3404,6 +3515,22 @@ export default function App() {
       // Ignore storage access errors
     }
   }, [tone]);
+
+  useEffect(() => {
+    if (!isTauriApp()) return;
+    const onLinkClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest('a[href]') as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const href = anchor.getAttribute('href') ?? '';
+      if (/^https?:\/\//i.test(href)) {
+        e.preventDefault();
+        openExternalUrl(href);
+      }
+    };
+    document.addEventListener('click', onLinkClick);
+    return () => document.removeEventListener('click', onLinkClick);
+  }, []);
 
   useEffect(() => {
     if (isTauriApp()) return;
@@ -4307,7 +4434,8 @@ export function LandingView({ onOpenApp, onOpenDesktopInfo }: LandingViewProps) 
 ###__INDEXA_FILE_BEGIN:src/components/ProxyDialog.tsx
 import { useState } from 'react';
 import { X } from 'lucide-react';
-import { clearResolverCache, getResolverCacheStats } from '../modResolver';
+import { isTauriApp } from '../desktopBridge';
+import { clearResolverCache, getResolverCacheStats, normalizeCurseForgeInput } from '../modResolver';
 
 interface ProxyDialogProps {
   proxyUrl: string;
@@ -4333,6 +4461,8 @@ export function ProxyDialog({
 }: ProxyDialogProps) {
   const [draft, setDraft] = useState(proxyUrl);
   const [cacheNotice, setCacheNotice] = useState<string>(formatCacheStats);
+  const cfMode = normalizeCurseForgeInput(draft).mode;
+  const webRawKeyWarning = !isTauriApp() && cfMode === 'apikey';
 
   return (
     <div
@@ -4360,18 +4490,37 @@ export function ProxyDialog({
         <div className="p-4 space-y-4">
           <div className="space-y-1.5">
             <label htmlFor="cf-proxy-input" className="block text-xs text-neutral-300">
-              CurseForge Proxy URL (optional)
+              {isTauriApp()
+                ? 'CurseForge API Key or Proxy URL (optional)'
+                : 'CurseForge Proxy URL (optional)'}
             </label>
             <input
               id="cf-proxy-input"
-              type="url"
+              type="text"
+              spellCheck={false}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              placeholder="https://your-proxy.example.com/v1"
+              placeholder={
+                isTauriApp()
+                  ? '$2a$10$... or https://your-proxy.example.com/v1'
+                  : 'https://your-proxy.example.com/v1'
+              }
               className="w-full h-8 px-2.5 border border-neutral-800 bg-black font-mono text-[11px] text-white placeholder:text-neutral-600 focus:border-neutral-500 focus:outline-none"
             />
             <p className="text-[11px] leading-relaxed text-neutral-500">
-              Modrinth resolves directly without credentials. Leave blank to skip CurseForge safely, or supply a proxy exposing <code className="font-mono text-neutral-300">/mods/search</code>.
+              {webRawKeyWarning ? (
+                <span className="text-neutral-300">
+                  Direct API keys only work inside the desktop <code className="font-mono text-white">Indexa.exe</code> (browser CORS blocks direct CurseForge requests). On the web, supply an <code className="font-mono text-white">https://</code> proxy URL.
+                </span>
+              ) : isTauriApp() ? (
+                <>
+                  Modrinth resolves directly without credentials. Paste your CurseForge API key (quotes optional) or a proxy exposing <code className="font-mono text-neutral-300">/mods/search</code>.
+                </>
+              ) : (
+                <>
+                  Modrinth resolves directly without credentials. Leave blank to skip CurseForge safely, or supply a proxy exposing <code className="font-mono text-neutral-300">/mods/search</code>.
+                </>
+              )}
             </p>
           </div>
           <div className="pt-2 border-t border-neutral-900 flex flex-wrap items-center justify-between gap-2">
@@ -6110,6 +6259,30 @@ export function trimNativeMemory(): void {
   void tauriInvoke('trim_memory').catch(() => {});
 }
 
+export async function tauriCurseForgeSearch<T>(params: {
+  apiKey: string;
+  query: string;
+  mcVersion?: string;
+  modLoaderType?: number | null;
+}): Promise<T> {
+  return tauriInvoke<T>('curseforge_search', {
+    apiKey: params.apiKey,
+    query: params.query,
+    mcVersion: params.mcVersion ?? null,
+    modLoaderType: params.modLoaderType ?? null,
+  });
+}
+
+export function openExternalUrl(url: string): void {
+  if (isTauriApp()) {
+    void tauriInvoke('open_external_url', { url }).catch(() => {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    });
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
 export async function tauriPickAndScan(
   mode: 'folder' | 'zip',
   onProgress?: (event: ScanProgressEvent) => void
@@ -6323,11 +6496,12 @@ import './index.css';
 createRoot(document.getElementById('root')!).render(<App />);
 ###__INDEXA_FILE_END:src/main.tsx
 ###__INDEXA_FILE_BEGIN:src/modResolver.ts
+import { isTauriApp, tauriCurseForgeSearch } from './desktopBridge';
 import { MODRINTH_SLUG_HINTS, isLikelyClientOnly, normalizeModId } from './scanner/filters';
 import type { DetectedMod, ModPlatformLink, ResolvedMod, ScanMetadata } from './types';
 
 const MODRINTH_API = 'https://api.modrinth.com/v2';
-const CACHE_STORAGE_KEY = 'indexa_resolver_cache_v2';
+const CACHE_STORAGE_KEY = 'indexa_resolver_cache_v3';
 const CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 14;
 const MAX_CACHE_ENTRIES = 400;
 const MAX_CACHED_SUMMARY_CHARS = 180;
@@ -6476,7 +6650,9 @@ export function scoreModCandidate(params: {
   } else if (qNorm && (qNorm === sNorm || qNorm === tNorm)) {
     identityScore = 0.45;
   } else if (qNorm && qNorm.length >= 4 && (sNorm.startsWith(qNorm) || tNorm.startsWith(qNorm))) {
-    identityScore = 0.25;
+    identityScore = 0.4;
+  } else if (qNorm && qNorm.length >= 5 && (sNorm.includes(qNorm) || tNorm.includes(qNorm))) {
+    identityScore = 0.3;
   } else {
     return 0;
   }
@@ -6795,48 +6971,98 @@ interface CurseForgeMod {
   }>;
 }
 
+export function normalizeCurseForgeInput(raw?: string): {
+  mode: 'none' | 'proxy' | 'apikey';
+  value: string;
+} {
+  const cleaned = (raw ?? '').trim().replace(/^["']+|["']+$/g, '').trim();
+  if (!cleaned) return { mode: 'none', value: '' };
+  if (/^https?:\/\//i.test(cleaned)) {
+    return { mode: 'proxy', value: cleaned.replace(/\/+$/, '') };
+  }
+  return { mode: 'apikey', value: cleaned };
+}
+
 export async function lookupCurseForge(
   modId: string,
   mcVersion: string,
   loader: ScanMetadata['loader'],
-  proxyUrl?: string,
+  proxyOrKey?: string,
   signal?: AbortSignal
 ): Promise<{ link: ModPlatformLink | null; reachable: boolean }> {
-  const cleanProxy = (proxyUrl ?? '').trim().replace(/\/+$/, '');
-  if (!cleanProxy) {
+  const cfInput = normalizeCurseForgeInput(proxyOrKey);
+  if (cfInput.mode === 'none') {
     return { link: null, reachable: false };
   }
-  if (!/^https?:\/\//i.test(cleanProxy)) {
+  if (cfInput.mode === 'apikey' && !isTauriApp()) {
+    // Raw API keys require the desktop Tauri runtime (Rust bypasses browser CORS).
     return { link: null, reachable: false };
   }
 
   loadCache();
-  const cacheKey = `curseforge|${cleanProxy}|${normalizeModId(modId)}|${mcVersion}|${loader}`;
+  const keyTag =
+    cfInput.mode === 'proxy'
+      ? cfInput.value
+      : `direct:${cfInput.value.slice(-8)}`;
+  const cacheKey = `curseforge|${keyTag}|${normalizeModId(modId)}|${mcVersion}|${loader}`;
   const cached = memoryCache.get(cacheKey);
   if (cached) {
     return { link: cached.link, reachable: true };
   }
 
-  const params = new URLSearchParams({
-    gameId: '432',
-    classId: '6',
-    searchFilter: modId.replace(/^mr_/, '').replace(/[_-]+/g, ' '),
-    pageSize: '5',
-  });
-  if (mcVersion && mcVersion !== 'Unknown') {
-    params.set('gameVersion', mcVersion);
-  }
+  const queryTerm = modId.replace(/^mr_/, '').replace(/[_-]+/g, ' ');
   const loaderEnum = curseForgeLoaderEnum(loader);
-  if (loaderEnum !== null) {
-    params.set('modLoaderType', String(loaderEnum));
-  }
 
   try {
-    const res = await fetchWithRetry(`${cleanProxy}/mods/search?${params.toString()}`, signal, 1);
-    if (!res.ok) {
-      return { link: null, reachable: false };
+    let payload: { data?: CurseForgeMod[] };
+    let versionConfirmed = Boolean(mcVersion && mcVersion !== 'Unknown' && loaderEnum !== null);
+    if (cfInput.mode === 'apikey') {
+      payload = await tauriCurseForgeSearch<{ data?: CurseForgeMod[] }>({
+        apiKey: cfInput.value,
+        query: queryTerm,
+        mcVersion: mcVersion && mcVersion !== 'Unknown' ? mcVersion : undefined,
+        modLoaderType: loaderEnum,
+      });
+      if ((payload.data?.length ?? 0) === 0 && (mcVersion !== 'Unknown' || loaderEnum !== null)) {
+        versionConfirmed = false;
+        payload = await tauriCurseForgeSearch<{ data?: CurseForgeMod[] }>({
+          apiKey: cfInput.value,
+          query: queryTerm,
+          mcVersion: undefined,
+          modLoaderType: null,
+        });
+      }
+    } else {
+      const fetchProxy = async (withFilters: boolean): Promise<{ data?: CurseForgeMod[] } | null> => {
+        const params = new URLSearchParams({
+          gameId: '432',
+          classId: '6',
+          searchFilter: queryTerm,
+          pageSize: '8',
+        });
+        if (withFilters) {
+          if (mcVersion && mcVersion !== 'Unknown') {
+            params.set('gameVersion', mcVersion);
+          }
+          if (loaderEnum !== null) {
+            params.set('modLoaderType', String(loaderEnum));
+          }
+        }
+        const res = await fetchWithRetry(`${cfInput.value}/mods/search?${params.toString()}`, signal, 1);
+        if (!res.ok) return null;
+        return (await res.json()) as { data?: CurseForgeMod[] };
+      };
+      const first = await fetchProxy(true);
+      if (!first) {
+        return { link: null, reachable: false };
+      }
+      payload = first;
+      if ((payload.data?.length ?? 0) === 0 && (mcVersion !== 'Unknown' || loaderEnum !== null)) {
+        versionConfirmed = false;
+        const fallback = await fetchProxy(false);
+        if (fallback) payload = fallback;
+      }
     }
-    const payload = (await res.json()) as { data?: CurseForgeMod[] };
     const items = payload.data ?? [];
     if (items.length === 0) {
       memoryCache.set(cacheKey, { timestamp: Date.now(), link: null });
@@ -6850,7 +7076,7 @@ export async function lookupCurseForge(
         queryId: modId,
         candidateSlug: item.slug,
         candidateTitle: item.name,
-        versionAndLoaderConfirmed: true,
+        versionAndLoaderConfirmed: versionConfirmed,
         downloads: item.downloadCount,
       });
       if (score > bestScore) {
@@ -6972,7 +7198,9 @@ export async function resolveMods(
           if (cf.link.environment !== 'unknown') next.environment = cf.link.environment;
         }
       }
-      if (!mr.link && !cf.link && mr.reachable && next.bucket !== 'active') {
+      if ((mr.link || cf.link) && next.bucket === 'unresolved') {
+        next.bucket = 'historical_removed';
+      } else if (!mr.link && !cf.link && mr.reachable && next.bucket !== 'active') {
         next.bucket = 'unresolved';
       }
 

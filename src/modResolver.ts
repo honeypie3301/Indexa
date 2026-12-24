@@ -1,8 +1,9 @@
+import { isTauriApp, tauriCurseForgeSearch } from './desktopBridge';
 import { MODRINTH_SLUG_HINTS, isLikelyClientOnly, normalizeModId } from './scanner/filters';
 import type { DetectedMod, ModPlatformLink, ResolvedMod, ScanMetadata } from './types';
 
 const MODRINTH_API = 'https://api.modrinth.com/v2';
-const CACHE_STORAGE_KEY = 'indexa_resolver_cache_v2';
+const CACHE_STORAGE_KEY = 'indexa_resolver_cache_v3';
 const CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 14;
 const MAX_CACHE_ENTRIES = 400;
 const MAX_CACHED_SUMMARY_CHARS = 180;
@@ -151,7 +152,9 @@ export function scoreModCandidate(params: {
   } else if (qNorm && (qNorm === sNorm || qNorm === tNorm)) {
     identityScore = 0.45;
   } else if (qNorm && qNorm.length >= 4 && (sNorm.startsWith(qNorm) || tNorm.startsWith(qNorm))) {
-    identityScore = 0.25;
+    identityScore = 0.4;
+  } else if (qNorm && qNorm.length >= 5 && (sNorm.includes(qNorm) || tNorm.includes(qNorm))) {
+    identityScore = 0.3;
   } else {
     return 0;
   }
@@ -470,48 +473,98 @@ interface CurseForgeMod {
   }>;
 }
 
+export function normalizeCurseForgeInput(raw?: string): {
+  mode: 'none' | 'proxy' | 'apikey';
+  value: string;
+} {
+  const cleaned = (raw ?? '').trim().replace(/^["']+|["']+$/g, '').trim();
+  if (!cleaned) return { mode: 'none', value: '' };
+  if (/^https?:\/\//i.test(cleaned)) {
+    return { mode: 'proxy', value: cleaned.replace(/\/+$/, '') };
+  }
+  return { mode: 'apikey', value: cleaned };
+}
+
 export async function lookupCurseForge(
   modId: string,
   mcVersion: string,
   loader: ScanMetadata['loader'],
-  proxyUrl?: string,
+  proxyOrKey?: string,
   signal?: AbortSignal
 ): Promise<{ link: ModPlatformLink | null; reachable: boolean }> {
-  const cleanProxy = (proxyUrl ?? '').trim().replace(/\/+$/, '');
-  if (!cleanProxy) {
+  const cfInput = normalizeCurseForgeInput(proxyOrKey);
+  if (cfInput.mode === 'none') {
     return { link: null, reachable: false };
   }
-  if (!/^https?:\/\//i.test(cleanProxy)) {
+  if (cfInput.mode === 'apikey' && !isTauriApp()) {
+    // Raw API keys require the desktop Tauri runtime (Rust bypasses browser CORS).
     return { link: null, reachable: false };
   }
 
   loadCache();
-  const cacheKey = `curseforge|${cleanProxy}|${normalizeModId(modId)}|${mcVersion}|${loader}`;
+  const keyTag =
+    cfInput.mode === 'proxy'
+      ? cfInput.value
+      : `direct:${cfInput.value.slice(-8)}`;
+  const cacheKey = `curseforge|${keyTag}|${normalizeModId(modId)}|${mcVersion}|${loader}`;
   const cached = memoryCache.get(cacheKey);
   if (cached) {
     return { link: cached.link, reachable: true };
   }
 
-  const params = new URLSearchParams({
-    gameId: '432',
-    classId: '6',
-    searchFilter: modId.replace(/^mr_/, '').replace(/[_-]+/g, ' '),
-    pageSize: '5',
-  });
-  if (mcVersion && mcVersion !== 'Unknown') {
-    params.set('gameVersion', mcVersion);
-  }
+  const queryTerm = modId.replace(/^mr_/, '').replace(/[_-]+/g, ' ');
   const loaderEnum = curseForgeLoaderEnum(loader);
-  if (loaderEnum !== null) {
-    params.set('modLoaderType', String(loaderEnum));
-  }
 
   try {
-    const res = await fetchWithRetry(`${cleanProxy}/mods/search?${params.toString()}`, signal, 1);
-    if (!res.ok) {
-      return { link: null, reachable: false };
+    let payload: { data?: CurseForgeMod[] };
+    let versionConfirmed = Boolean(mcVersion && mcVersion !== 'Unknown' && loaderEnum !== null);
+    if (cfInput.mode === 'apikey') {
+      payload = await tauriCurseForgeSearch<{ data?: CurseForgeMod[] }>({
+        apiKey: cfInput.value,
+        query: queryTerm,
+        mcVersion: mcVersion && mcVersion !== 'Unknown' ? mcVersion : undefined,
+        modLoaderType: loaderEnum,
+      });
+      if ((payload.data?.length ?? 0) === 0 && (mcVersion !== 'Unknown' || loaderEnum !== null)) {
+        versionConfirmed = false;
+        payload = await tauriCurseForgeSearch<{ data?: CurseForgeMod[] }>({
+          apiKey: cfInput.value,
+          query: queryTerm,
+          mcVersion: undefined,
+          modLoaderType: null,
+        });
+      }
+    } else {
+      const fetchProxy = async (withFilters: boolean): Promise<{ data?: CurseForgeMod[] } | null> => {
+        const params = new URLSearchParams({
+          gameId: '432',
+          classId: '6',
+          searchFilter: queryTerm,
+          pageSize: '8',
+        });
+        if (withFilters) {
+          if (mcVersion && mcVersion !== 'Unknown') {
+            params.set('gameVersion', mcVersion);
+          }
+          if (loaderEnum !== null) {
+            params.set('modLoaderType', String(loaderEnum));
+          }
+        }
+        const res = await fetchWithRetry(`${cfInput.value}/mods/search?${params.toString()}`, signal, 1);
+        if (!res.ok) return null;
+        return (await res.json()) as { data?: CurseForgeMod[] };
+      };
+      const first = await fetchProxy(true);
+      if (!first) {
+        return { link: null, reachable: false };
+      }
+      payload = first;
+      if ((payload.data?.length ?? 0) === 0 && (mcVersion !== 'Unknown' || loaderEnum !== null)) {
+        versionConfirmed = false;
+        const fallback = await fetchProxy(false);
+        if (fallback) payload = fallback;
+      }
     }
-    const payload = (await res.json()) as { data?: CurseForgeMod[] };
     const items = payload.data ?? [];
     if (items.length === 0) {
       memoryCache.set(cacheKey, { timestamp: Date.now(), link: null });
@@ -525,7 +578,7 @@ export async function lookupCurseForge(
         queryId: modId,
         candidateSlug: item.slug,
         candidateTitle: item.name,
-        versionAndLoaderConfirmed: true,
+        versionAndLoaderConfirmed: versionConfirmed,
         downloads: item.downloadCount,
       });
       if (score > bestScore) {
@@ -647,7 +700,9 @@ export async function resolveMods(
           if (cf.link.environment !== 'unknown') next.environment = cf.link.environment;
         }
       }
-      if (!mr.link && !cf.link && mr.reachable && next.bucket !== 'active') {
+      if ((mr.link || cf.link) && next.bucket === 'unresolved') {
+        next.bucket = 'historical_removed';
+      } else if (!mr.link && !cf.link && mr.reachable && next.bucket !== 'active') {
         next.bucket = 'unresolved';
       }
 

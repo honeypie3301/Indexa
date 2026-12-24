@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
-import { clearResolverCache, getResolverCacheStats } from '../modResolver';
+import { isTauriApp } from '../desktopBridge';
+import { clearResolverCache, getResolverCacheStats, normalizeCurseForgeInput } from '../modResolver';
 
 interface ProxyDialogProps {
   proxyUrl: string;
@@ -26,6 +27,8 @@ export function ProxyDialog({
 }: ProxyDialogProps) {
   const [draft, setDraft] = useState(proxyUrl);
   const [cacheNotice, setCacheNotice] = useState<string>(formatCacheStats);
+  const cfMode = normalizeCurseForgeInput(draft).mode;
+  const webRawKeyWarning = !isTauriApp() && cfMode === 'apikey';
 
   return (
     <div
@@ -53,18 +56,37 @@ export function ProxyDialog({
         <div className="p-4 space-y-4">
           <div className="space-y-1.5">
             <label htmlFor="cf-proxy-input" className="block text-xs text-neutral-300">
-              CurseForge Proxy URL (optional)
+              {isTauriApp()
+                ? 'CurseForge API Key or Proxy URL (optional)'
+                : 'CurseForge Proxy URL (optional)'}
             </label>
             <input
               id="cf-proxy-input"
-              type="url"
+              type="text"
+              spellCheck={false}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              placeholder="https://your-proxy.example.com/v1"
+              placeholder={
+                isTauriApp()
+                  ? '$2a$10$... or https://your-proxy.example.com/v1'
+                  : 'https://your-proxy.example.com/v1'
+              }
               className="w-full h-8 px-2.5 border border-neutral-800 bg-black font-mono text-[11px] text-white placeholder:text-neutral-600 focus:border-neutral-500 focus:outline-none"
             />
             <p className="text-[11px] leading-relaxed text-neutral-500">
-              Modrinth resolves directly without credentials. Leave blank to skip CurseForge safely, or supply a proxy exposing <code className="font-mono text-neutral-300">/mods/search</code>.
+              {webRawKeyWarning ? (
+                <span className="text-neutral-300">
+                  Direct API keys only work inside the desktop <code className="font-mono text-white">Indexa.exe</code> (browser CORS blocks direct CurseForge requests). On the web, supply an <code className="font-mono text-white">https://</code> proxy URL.
+                </span>
+              ) : isTauriApp() ? (
+                <>
+                  Modrinth resolves directly without credentials. Paste your CurseForge API key (quotes optional) or a proxy exposing <code className="font-mono text-neutral-300">/mods/search</code>.
+                </>
+              ) : (
+                <>
+                  Modrinth resolves directly without credentials. Leave blank to skip CurseForge safely, or supply a proxy exposing <code className="font-mono text-neutral-300">/mods/search</code>.
+                </>
+              )}
             </p>
           </div>
           <div className="pt-2 border-t border-neutral-900 flex flex-wrap items-center justify-between gap-2">

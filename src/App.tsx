@@ -9,7 +9,7 @@ import { buildMarkdownReport, defaultReportBase, downloadTextFile } from './repo
 import type { RecentWorldRecord } from './recentWorlds';
 import type { DiscoveredWorld } from './saveDiscovery';
 import type { DroppedSavePayload } from './scanner/dropEntries';
-import { isTauriApp } from './desktopBridge';
+import { isTauriApp, openExternalUrl } from './desktopBridge';
 import { isDesktopBridge } from './scannerBridge';
 import type { ResolvedMod } from './types';
 import { useSaveScanner } from './useSaveScanner';
@@ -97,6 +97,22 @@ export default function App() {
       // Ignore storage access errors
     }
   }, [tone]);
+
+  useEffect(() => {
+    if (!isTauriApp()) return;
+    const onLinkClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest('a[href]') as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const href = anchor.getAttribute('href') ?? '';
+      if (/^https?:\/\//i.test(href)) {
+        e.preventDefault();
+        openExternalUrl(href);
+      }
+    };
+    document.addEventListener('click', onLinkClick);
+    return () => document.removeEventListener('click', onLinkClick);
+  }, []);
 
   useEffect(() => {
     if (isTauriApp()) return;

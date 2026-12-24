@@ -9,7 +9,7 @@ Indexa is built for players who accidentally deleted their `mods/` folder, lost 
 - **Instant metadata pass:** `level.dat` (including `fml.LoadingModList` with exact versions on NeoForge/Forge), `datapacks/`, `advancements/*.json`, `stats/*.json`, `playerdata/*.dat` (skipping `*_old`), `data/*.dat` (including backpack/QIO/loot caches), `serverconfig/`, `defaultconfigs/`, and custom `dimensions/`. Huge binary caches such as `DistantHorizons.sqlite` are detected by filename only and never read blindly.
 - **Strict deep `.mca` NBT scan:** Scans Overworld (`region/`, `entities/`, `poi/`), Nether (`DIM-1/`), End (`DIM1/`), and modded dimensions using strict big-endian NBT parsing (skipping packed `block_states` long arrays so zero raw-byte garbage false positives occur). Catches placed blocks, biomes, structures, scheduled ticks, villager trades, POIs, entities, 1.20.5+ data components, and items nested inside chests, barrels, shulkers, backpacks, and machines.
 - **Active vs. historical separation:** Splits `active` loaded mods from `historical_removed` traces still baked into chunks/chests/loot history, automatically surfaces `required_dependency` libraries from Modrinth/CurseForge, and flags optional client-only mods (such as Sodium or Iris).
-- **Direct mod links:** Resolves detected namespaces to **Modrinth** (public API v2, no key required) and **CurseForge** (via an optional configurable proxy URL) with confidence scoring, alias deduplication, backoff, and caching.
+- **Direct mod links:** Resolves detected namespaces to **Modrinth** (public API v2, no key required) and **CurseForge** (direct API key in the desktop `Indexa.exe`, or an optional configurable proxy URL on web/desktop) with confidence scoring, alias deduplication, backoff, and caching.
 
 ## Supported Versions & Loaders
 
@@ -48,24 +48,18 @@ cargo build --release --manifest-path scanner-rs/Cargo.toml
 ./scanner-rs/target/release/indexa-engine /path/to/world
 ```
 
-### Optional CurseForge Proxy URL
+### Optional CurseForge API Key or Proxy URL
 
-Because CurseForge requires an API key, no key is embedded in client code. To enable CurseForge links alongside Modrinth, click **Proxy** in the workspace header and enter the base URL of a proxy service implementing:
+Because CurseForge requires an API key, no key is embedded in the app or website. Click **Proxy** in the workspace header to enable CurseForge links alongside Modrinth:
+
+- **Desktop app (`Indexa.exe`):** Paste your **CurseForge API key** directly (e.g. `$2a$10$...`, quotes optional) from the CurseForge for Studios console. Requests are sent directly from Rust (`x-api-key` header) so the key stays strictly local on your PC with no CORS issues or proxy needed. You can also enter a proxy URL if preferred.
+- **Web app:** Browsers block direct CurseForge API requests via CORS, so enter the base URL of a proxy service (such as a Cloudflare Worker holding your key as a secret) implementing:
 
 ```text
 GET {proxyUrl}/mods/search?gameId=432&classId=6&gameVersion=<mcVersion>&modLoaderType=<loaderEnum>&searchFilter=<term>&pageSize=5
 ```
 
 If left empty or unreachable, CurseForge is skipped gracefully and Modrinth resolution continues normally.
-
-## GitHub Pages Deployment
-
-The web app uses hash routing (`#/` and `#/app`) and relative Vite assets (`base: process.env.VITE_BASE_PATH || './'`). A pre-configured workflow is included at `.github/workflows/deploy.yml`.
-
-1. Push this repository to GitHub with default branch `main`.
-2. Open **Settings → Pages**.
-3. Set **Source** to **GitHub Actions**.
-4. Trigger a push to `main` (or run the workflow manually from the **Actions** tab).
 
 ## Limitations & Notes
 

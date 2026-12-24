@@ -7,7 +7,7 @@ mod scanner;
 
 use serde::Serialize;
 use std::path::PathBuf;
-use tauri::{Emitter, WindowEvent};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
 
 #[cfg(windows)]
 fn trim_process_memory() {
@@ -269,14 +269,123 @@ fn trim_memory() {
     trim_process_memory();
 }
 
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("Only http/https URLs are allowed.".into());
+    }
+    open::that(trimmed).map_err(|e| format!("Could not open URL: {e}"))
+}
+
+#[tauri::command]
+async fn curseforge_search(
+    api_key: String,
+    query: String,
+    mc_version: Option<String>,
+    mod_loader_type: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let key = api_key.trim().trim_matches('"').trim_matches('\'').to_string();
+    if key.is_empty() {
+        return Err("CurseForge API key is empty.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut req = ureq::get("https://api.curseforge.com/v1/mods/search")
+            .set("x-api-key", &key)
+            .set("Accept", "application/json")
+            .query("gameId", "432")
+            .query("classId", "6")
+            .query("searchFilter", &query)
+            .query("pageSize", "8");
+        if let Some(ref v) = mc_version {
+            if !v.is_empty() && v != "Unknown" {
+                req = req.query("gameVersion", v);
+            }
+        }
+        if let Some(loader) = mod_loader_type {
+            req = req.query("modLoaderType", &loader.to_string());
+        }
+        let resp = req
+            .call()
+            .map_err(|e| format!("CurseForge request failed: {e}"))?;
+        let json: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| format!("CurseForge JSON decode failed: {e}"))?;
+        Ok(json)
+    })
+    .await
+    .map_err(|e| format!("CurseForge task failed: {e}"))?
+}
+
+#[cfg(windows)]
+fn fit_window_to_work_area(window: &tauri::WebviewWindow) {
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    extern "system" {
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut Rect,
+            f_win_ini: u32,
+        ) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut wa = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa, 0) } != 0;
+    if !ok {
+        return;
+    }
+    let wa_w = (wa.right - wa.left).max(400);
+    let wa_h = (wa.bottom - wa.top).max(300);
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let pad = (16.0 * scale).round() as i32;
+    let max_w = (wa_w - pad).max(400);
+    let max_h = (wa_h - pad).max(300);
+
+    let desired_w = (1280.0 * scale).round() as i32;
+    let desired_h = (800.0 * scale).round() as i32;
+    let cur = window.outer_size().ok();
+    let cur_w = cur.map(|s| s.width as i32).unwrap_or(desired_w);
+    let cur_h = cur.map(|s| s.height as i32).unwrap_or(desired_h);
+
+    let target_w = cur_w.min(max_w).max(1);
+    let target_h = cur_h.min(max_h).max(1);
+
+    let _ = window.set_size(PhysicalSize::new(target_w as u32, target_h as u32));
+    let x = wa.left + ((wa_w - target_w) / 2).max(0);
+    let y = wa.top + ((wa_h - target_h) / 2).max(0);
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+}
+
+#[cfg(not(windows))]
+fn fit_window_to_work_area(_window: &tauri::WebviewWindow) {}
+
 fn main() {
     tauri::Builder::default()
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                fit_window_to_work_area(&window);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             pick_and_scan_save,
             pick_and_scan_zip,
             scan_native_path,
             discover_native_saves,
             trim_memory,
+            curseforge_search,
+            open_external_url,
         ])
         .on_window_event(|_window, event| {
             if let WindowEvent::Focused(false) = event {
