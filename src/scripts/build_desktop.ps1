@@ -65,13 +65,15 @@ function Extract-Section([string]$text, [string]$name) {
 function Regenerate-Icon([string]$icoPath) {
   Add-Type -AssemblyName System.Drawing
   $specs = @(
-    @(16,  1, 0,  2,  8, 1,  3, 11,  8, 1, 13),
-    @(24,  1, 0,  4, 10, 2,  5, 16, 12, 1, 19),
-    @(32,  1, 0,  4, 12, 2,  6, 22, 16, 2, 26),
-    @(48,  1, 1,  6, 18, 3,  9, 34, 24, 2, 39),
-    @(64,  2, 1,  8, 24, 4, 12, 46, 32, 3, 52),
-    @(128, 2, 3, 14, 46, 6, 25, 97, 62, 5, 105),
-    @(256, 4, 6, 28, 92, 12, 51, 195, 124, 10, 210)
+    @(16,  1, 0,  2,  6, 1,  3, 11,  8, 1, 13),
+    @(20,  1, 0,  2,  6, 1,  4, 14, 10, 1, 16),
+    @(24,  1, 0,  2,  8, 1,  5, 17, 12, 1, 20),
+    @(32,  1, 0,  4, 10, 2,  6, 23, 16, 2, 26),
+    @(40,  1, 0,  4, 12, 2,  8, 29, 20, 2, 33),
+    @(48,  1, 1,  4, 14, 2,  9, 36, 24, 2, 39),
+    @(64,  1, 1,  6, 16, 2, 13, 48, 32, 3, 52),
+    @(128, 2, 2, 11, 31, 3, 25, 96, 62, 5, 105),
+    @(256, 4, 4, 22, 62, 4, 51, 193, 124, 10, 210)
   )
   $pngList = New-Object System.Collections.Generic.List[object]
   foreach ($s in $specs) {
@@ -85,17 +87,29 @@ function Regenerate-Icon([string]$icoPath) {
       $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
       $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
       $g.Clear([System.Drawing.Color]::Black)
-      $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(46, 46, 46), $b)
-      $g.DrawRectangle($pen, $ins, $ins, $sz - 1 - 2 * $ins, $sz - 1 - 2 * $ins)
+      $borderBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(46, 46, 46))
+      $g.FillRectangle($borderBrush, $ins, $ins, $sz - 2 * $ins, $sz - 2 * $ins)
+      $g.FillRectangle([System.Drawing.Brushes]::Black, $ins + $b, $ins + $b, $sz - 2 * ($ins + $b), $sz - 2 * ($ins + $b))
+      $borderBrush.Dispose()
       if ($sz -ge 128) {
         $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
-        $fpx = [int][Math]::Round(216 * ($sz / 256.0))
-        $font = New-Object System.Drawing.Font('Times New Roman', $fpx, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
-        $sf = New-Object System.Drawing.StringFormat
-        $sf.Alignment = [System.Drawing.StringAlignment]::Center
-        $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
-        $g.DrawString('I', $font, [System.Drawing.Brushes]::White, (New-Object System.Drawing.RectangleF(0, $ty - 4, $sz, ($by - $ty + 8))), $sf)
+        $sc = $sz / 256.0
+        $gp = New-Object System.Drawing.Drawing2D.GraphicsPath
+        $gp.AddLine([single](97*$sc), [single](51*$sc), [single](159*$sc), [single](51*$sc))
+        $gp.AddLine([single](159*$sc), [single](51*$sc), [single](159*$sc), [single](55*$sc))
+        $gp.AddBezier([single](159*$sc), [single](55*$sc), [single](143.5*$sc), [single](55*$sc), [single](139*$sc), [single](58.2*$sc), [single](139*$sc), [single](68*$sc))
+        $gp.AddLine([single](139*$sc), [single](68*$sc), [single](139*$sc), [single](177*$sc))
+        $gp.AddBezier([single](139*$sc), [single](177*$sc), [single](139*$sc), [single](186.8*$sc), [single](143.5*$sc), [single](190*$sc), [single](159*$sc), [single](190*$sc))
+        $gp.AddLine([single](159*$sc), [single](190*$sc), [single](159*$sc), [single](194*$sc))
+        $gp.AddLine([single](159*$sc), [single](194*$sc), [single](97*$sc), [single](194*$sc))
+        $gp.AddLine([single](97*$sc), [single](194*$sc), [single](97*$sc), [single](190*$sc))
+        $gp.AddBezier([single](97*$sc), [single](190*$sc), [single](112.5*$sc), [single](190*$sc), [single](117*$sc), [single](186.8*$sc), [single](117*$sc), [single](177*$sc))
+        $gp.AddLine([single](117*$sc), [single](177*$sc), [single](117*$sc), [single](68*$sc))
+        $gp.AddBezier([single](117*$sc), [single](68*$sc), [single](117*$sc), [single](58.2*$sc), [single](112.5*$sc), [single](55*$sc), [single](97*$sc), [single](55*$sc))
+        $gp.CloseFigure()
+        $g.FillPath([System.Drawing.Brushes]::White, $gp)
+        $gp.Dispose()
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
       } else {
         $g.FillRectangle([System.Drawing.Brushes]::White, [int]($cx - $fw / 2), $ty, $fw, $fh)
         $g.FillRectangle([System.Drawing.Brushes]::White, [int]($cx - $sw / 2), $ty, $sw, ($by - $ty + 1))

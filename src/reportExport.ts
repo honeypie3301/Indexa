@@ -4,10 +4,20 @@ function sanitizeFilename(name: string): string {
   return name.trim().replace(/[<>:"/\\|?*\x00-\x1f]+/g, '-').replace(/\s+/g, '-') || 'indexa-report';
 }
 
+export function defaultReportBase(metadata: ScanMetadata): string {
+  const raw = metadata.folderName?.trim() || metadata.levelName;
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug ? `${slug}-mods` : 'indexa-mods';
+}
+
 export function buildMarkdownReport(metadata: ScanMetadata, mods: ResolvedMod[]): string {
   const lines: string[] = [
-    `# ${metadata.levelName} — Mod Scan Report`,
+    `# ${metadata.levelName}${metadata.folderName ? ` (${metadata.folderName})` : ''} — Mod Scan Report`,
     '',
+    ...(metadata.folderName ? [`- **Folder:** \`${metadata.folderName}\``] : []),
     `- **Minecraft Version:** ${metadata.mcVersion} (DataVersion ${metadata.dataVersion})`,
     `- **Loader:** ${metadata.loader}`,
     `- **Dimensions:** ${metadata.dimensions.join(', ')}`,

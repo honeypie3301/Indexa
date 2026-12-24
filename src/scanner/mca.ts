@@ -155,13 +155,13 @@ export function scanMcaBytes(
         }
       }
 
-      const blockTicks = asList(level.block_ticks) ?? [];
+      const blockTicks = asList(level.block_ticks) ?? asList(level.TileTicks) ?? [];
       for (const tickRaw of blockTicks) {
         const tick = asCompound(tickRaw);
         const id = asString(tick?.i);
         if (id) onHit({ resourceId: id, source: 'region_tick', location: fileName });
       }
-      const fluidTicks = asList(level.fluid_ticks) ?? [];
+      const fluidTicks = asList(level.fluid_ticks) ?? asList(level.LiquidTicks) ?? [];
       for (const tickRaw of fluidTicks) {
         const tick = asCompound(tickRaw);
         const id = asString(tick?.i);

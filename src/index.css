@@ -115,15 +115,21 @@ select:focus-visible {
 }
 
 .paper-scrollbar {
-  scrollbar-color: #c8c8c8 #0a0a0a;
+  color-scheme: light;
+  scrollbar-width: thin;
+  scrollbar-color: #c4c4c4 #f3f3f3;
 }
 
 .paper-scrollbar::-webkit-scrollbar-track {
-  background: #0a0a0a;
+  background: #f3f3f3;
 }
 
 .paper-scrollbar::-webkit-scrollbar-thumb {
-  background: #333333;
+  background: #c4c4c4;
+}
+
+.paper-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #9a9a9a;
 }
 
 .cv-card {
@@ -134,54 +140,4 @@ select:focus-visible {
 .cv-row {
   content-visibility: auto;
   contain-intrinsic-size: auto 66px;
-}
-
-.print-only-sheet {
-  display: none;
-}
-
-@media print {
-  html,
-  body {
-    background: #ffffff !important;
-    color: #000000 !important;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-  }
-
-  .no-print {
-    display: none !important;
-  }
-
-  .print-only-sheet {
-    display: block !important;
-    width: 100%;
-  }
-
-  .cv-card,
-  .cv-row {
-    content-visibility: visible !important;
-  }
-
-  .print-card {
-    break-inside: avoid;
-    page-break-inside: avoid;
-  }
-
-  .print-allow-break {
-    break-inside: auto;
-    page-break-inside: auto;
-  }
-
-  pre,
-  code {
-    white-space: pre-wrap !important;
-    word-break: break-word !important;
-    overflow-wrap: anywhere !important;
-  }
-
-  a {
-    color: #111111 !important;
-    text-decoration: underline !important;
-  }
 }

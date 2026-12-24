@@ -64,6 +64,7 @@ export interface ResolvedMod extends DetectedMod {
 
 export interface ScanMetadata {
   levelName: string;
+  folderName?: string;
   mcVersion: string;
   dataVersion: number;
   loader: 'neoforge' | 'forge' | 'fabric' | 'quilt' | 'vanilla' | 'unknown';

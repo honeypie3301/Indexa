@@ -107,7 +107,7 @@ export function ContextMenu({ x, y, entries, onClose }: ContextMenuProps) {
       ref={menuRef}
       role="menu"
       tabIndex={-1}
-      className="no-print fixed left-[var(--menu-x)] top-[var(--menu-y)] z-50 min-w-[220px] max-w-[280px] border border-neutral-700 bg-black py-1 shadow-[0_12px_32px_rgba(0,0,0,0.85)] focus:outline-none select-none"
+      className="fixed left-[var(--menu-x)] top-[var(--menu-y)] z-50 min-w-[220px] max-w-[280px] border border-neutral-700 bg-black py-1 shadow-[0_12px_32px_rgba(0,0,0,0.85)] focus:outline-none select-none"
       onContextMenu={(e) => e.preventDefault()}
     >
       {entries.map((entry, idx) => {

@@ -207,6 +207,7 @@ function collectJsonStrings(value: unknown, onStr: (s: string) => void, depth = 
 }
 
 export interface RunScanCallbacks {
+  folderName?: string;
   onProgress?: (event: ScanProgressEvent) => void;
   onPartialResult?: (result: ScanResult) => void;
   signal?: AbortSignal;
@@ -218,7 +219,9 @@ export async function runTwoStageSaveScan(
 ): Promise<ScanResult> {
   const startTime = Date.now();
   const elapsed = () => Math.max(0, Date.now() - startTime);
-  const { entries } = normalizeSaveEntries(rawEntries);
+  const { entries, rootPrefix } = normalizeSaveEntries(rawEntries);
+  const prefixFolder = rootPrefix.split('/').filter(Boolean).pop();
+  const saveFolderName = prefixFolder || callbacks.folderName?.trim() || undefined;
   const collector = new EvidenceCollector();
   const decoder = new TextDecoder('utf-8', { fatal: false });
 
@@ -226,7 +229,7 @@ export async function runTwoStageSaveScan(
   const skippedBinaryCaches: string[] = [];
   const siblingFolders = new Set<string>();
 
-  let levelName = 'Unknown World';
+  let levelName = saveFolderName ?? 'Unknown World';
   let mcVersion = 'Unknown';
   let dataVersion = 0;
   let loader: ScanMetadata['loader'] = 'unknown';
@@ -269,8 +272,12 @@ export async function runTwoStageSaveScan(
       const brandsRaw = asList(data.ServerBrands) ?? [];
       const brands = brandsRaw.map((b) => asString(b)).filter((b): b is string => Boolean(b));
 
-      const fml = asCompound(nbt.fml) ?? asCompound(data.fml);
-      const loadingList = asList(fml?.LoadingModList) ?? [];
+      const fml =
+        asCompound(nbt.fml) ??
+        asCompound(data.fml) ??
+        asCompound(nbt.FML) ??
+        asCompound(data.FML);
+      const loadingList = asList(fml?.LoadingModList) ?? asList(fml?.ModList) ?? [];
       if (loadingList.length > 0) {
         hasAuthoritativeModList = true;
         for (const itemRaw of loadingList) {
@@ -405,6 +412,7 @@ export async function runTwoStageSaveScan(
 
   const stage1Metadata: ScanMetadata = {
     levelName,
+    folderName: saveFolderName,
     mcVersion,
     dataVersion,
     loader,
@@ -490,6 +498,7 @@ export async function runTwoStageSaveScan(
 
   const finalMetadata: ScanMetadata = {
     levelName,
+    folderName: saveFolderName,
     mcVersion,
     dataVersion,
     loader,

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
-import { clearResolverCache } from '../modResolver';
+import { clearResolverCache, getResolverCacheStats } from '../modResolver';
 
 interface ProxyDialogProps {
   proxyUrl: string;
@@ -8,6 +8,13 @@ interface ProxyDialogProps {
   onReResolve: () => void;
   hasScan: boolean;
   onClose: () => void;
+}
+
+function formatCacheStats(): string {
+  const { entries, bytes } = getResolverCacheStats();
+  if (entries === 0) return 'Lookup cache: empty';
+  const kb = bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+  return `Lookup cache: ${entries} mods (${kb})`;
 }
 
 export function ProxyDialog({
@@ -18,11 +25,11 @@ export function ProxyDialog({
   onClose,
 }: ProxyDialogProps) {
   const [draft, setDraft] = useState(proxyUrl);
-  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
+  const [cacheNotice, setCacheNotice] = useState<string>(formatCacheStats);
 
   return (
     <div
-      className="no-print fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
@@ -65,7 +72,7 @@ export function ProxyDialog({
               type="button"
               onClick={() => {
                 clearResolverCache();
-                setCacheNotice('Cache cleared.');
+                setCacheNotice('Lookup cache cleared (0 mods).');
               }}
               className="h-8 px-2.5 border border-neutral-800 bg-black text-xs text-neutral-300 hover:border-neutral-500 hover:text-white transition-colors cursor-pointer"
             >
@@ -97,9 +104,7 @@ export function ProxyDialog({
               </button>
             </div>
           </div>
-          {cacheNotice ? (
-            <p className="font-mono text-[11px] text-neutral-400">{cacheNotice}</p>
-          ) : null}
+          <p className="font-mono text-[11px] text-neutral-500">{cacheNotice}</p>
         </div>
       </div>
     </div>

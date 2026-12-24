@@ -30,7 +30,7 @@ export function DesktopInfoDialog({ onOpenWebApp, onClose }: DesktopInfoDialogPr
 
   return (
     <div
-      className="no-print fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
@@ -53,10 +53,10 @@ export function DesktopInfoDialog({ onOpenWebApp, onClose }: DesktopInfoDialogPr
         </div>
         <div className="p-4 space-y-3 text-xs leading-relaxed text-neutral-300">
           <p>
-            Download <code className="font-mono text-neutral-100">build_indexa.bat</code> — a standalone, self-contained Windows launcher modeled on Folio. It embeds the app bundle, C# desktop host, and monochrome <code className="font-mono text-neutral-100">I</code> icon so it builds <code className="font-mono text-neutral-100">Indexa.exe</code> offline using Windows&apos; built-in .NET compiler from any folder, even if the repository is deleted.
+            Download <code className="font-mono text-neutral-100">build_indexa.bat</code> — a standalone, self-contained Windows builder modeled on Quota. It embeds the full Rust source tree and sharp monochrome <code className="font-mono text-neutral-100">I</code> icons (<code className="font-mono text-neutral-100">PerMonitorV2</code> DPI manifest + classic BMP/PNG <code className="font-mono text-neutral-100">.ico</code>), installs Rust/MSVC tools if needed, and outputs native <code className="font-mono text-neutral-100">Indexa.exe</code> into your Downloads folder.
           </p>
           <p>
-            The generated EXE runs in low-memory Chromium app mode with working-set trimming and streams save files directly from disk via the local loopback bridge.
+            Runs natively via <code className="font-mono text-neutral-100">eframe</code>/<code className="font-mono text-neutral-100">egui</code> with zero Microsoft Edge or WebView2 processes — Task Manager shows <code className="font-mono text-neutral-100">Indexa.exe</code> directly.
           </p>
           <pre className="border border-neutral-800 bg-neutral-950 p-2.5 font-mono text-[11px] text-neutral-200 overflow-x-auto">
             python3 scripts/sync_launcher.py   # refresh .bat after edits

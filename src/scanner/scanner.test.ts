@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { zipSync } from 'fflate';
+import { gzipSync, zipSync } from 'fflate';
 import { clampMenuPosition } from '../contextMenuLayout';
 import {
   confidenceFromScore,
@@ -11,6 +11,8 @@ import {
 import { createDemoSaveEntries } from './demoWorld';
 import { entriesFromZipBytes, runTwoStageSaveScan } from './engine';
 import { parseValidResourceLocation } from './filters';
+import { buildMcaArchive } from './mca';
+import { encodeNbtCompound, nbt } from './nbtWriter';
 
 test('zero binary false positives on packed block_states long arrays', async () => {
   const result = await runTwoStageSaveScan(createDemoSaveEntries());
@@ -111,6 +113,7 @@ test('zip archive ingestion normalizes nested world folder prefix', async () => 
   const zipped = zipSync(zipInput);
   const result = await runTwoStageSaveScan(entriesFromZipBytes(zipped));
   assert.equal(result.metadata.levelName, 'Eldergrove Survival');
+  assert.equal(result.metadata.folderName, 'my_world');
   assert.ok(result.metadata.totalChunksScanned >= 1);
 });
 
@@ -179,4 +182,92 @@ test('clampMenuPosition keeps context menu inside viewport bounds', () => {
     ),
     { x: 8, y: 8 }
   );
+});
+
+test('scans pre-1.18 Anvil worlds (MC 1.16.5 Level.Sections, Palette, TileEntities, TileTicks, FML)', async () => {
+  const levelDat116 = encodeNbtCompound({
+    Data: nbt.compound({
+      LevelName: nbt.str('Old Forge World'),
+      DataVersion: nbt.int(2586),
+      Version: nbt.compound({
+        Name: nbt.str('1.16.5'),
+        Id: nbt.int(2586),
+      }),
+    }),
+    FML: nbt.compound({
+      ModList: nbt.list('compound', [
+        nbt.compound({ ModId: nbt.str('thermal'), ModVersion: nbt.str('1.3.0') }),
+        nbt.compound({ ModId: nbt.str('immersiveengineering'), ModVersion: nbt.str('5.1.0') }),
+      ]),
+    }),
+  });
+
+  const chunk116 = encodeNbtCompound({
+    DataVersion: nbt.int(2586),
+    Level: nbt.compound({
+      Sections: nbt.list('compound', [
+        nbt.compound({
+          Y: nbt.byte(2),
+          Palette: nbt.list('compound', [
+            nbt.compound({ Name: nbt.str('minecraft:stone') }),
+            nbt.compound({ Name: nbt.str('thermal:machine_frame') }),
+            nbt.compound({ Name: nbt.str('botania:livingrock') }),
+          ]),
+        }),
+      ]),
+      TileEntities: nbt.list('compound', [
+        nbt.compound({
+          id: nbt.str('immersiveengineering:crusher'),
+        }),
+      ]),
+      TileTicks: nbt.list('compound', [
+        nbt.compound({ i: nbt.str('mekanism:basic_logistical_transporter') }),
+      ]),
+      Structures: nbt.compound({
+        Starts: nbt.compound({
+          'repurposed_structures:village_oak': nbt.compound({}),
+        }),
+      }),
+    }),
+  });
+
+  const entries = [
+    {
+      path: 'LegacyFolder/level.dat',
+      size: levelDat116.byteLength,
+      readBytes: async () => gzipSync(levelDat116),
+    },
+    {
+      path: 'LegacyFolder/region/r.0.0.mca',
+      size: 8192,
+      readBytes: async () => buildMcaArchive([chunk116]),
+    },
+  ];
+
+  const result = await runTwoStageSaveScan(entries);
+  assert.equal(result.metadata.levelName, 'Old Forge World');
+  assert.equal(result.metadata.folderName, 'LegacyFolder');
+  assert.equal(result.metadata.mcVersion, '1.16.5');
+  assert.equal(result.metadata.dataVersion, 2586);
+  assert.equal(result.metadata.loader, 'forge');
+  assert.equal(result.metadata.totalChunksScanned, 1);
+  assert.equal(result.metadata.totalBlockEntitiesScanned, 1);
+
+  const thermal = result.mods.find((m) => m.id === 'thermal');
+  assert.equal(thermal?.bucket, 'active');
+  assert.equal(thermal?.detectedVersion, '1.3.0');
+  assert.ok(thermal?.evidence.some((e) => e.source === 'region_block_palette'));
+
+  const ie = result.mods.find((m) => m.id === 'immersiveengineering');
+  assert.equal(ie?.bucket, 'active');
+  assert.ok(ie?.evidence.some((e) => e.source === 'block_entity_container'));
+
+  const botania = result.mods.find((m) => m.id === 'botania');
+  assert.equal(botania?.bucket, 'historical_removed');
+
+  const mek = result.mods.find((m) => m.id === 'mekanism');
+  assert.ok(mek?.evidence.some((e) => e.source === 'region_tick'));
+
+  const rs = result.mods.find((m) => m.id === 'repurposed_structures');
+  assert.ok(rs?.evidence.some((e) => e.source === 'region_structure'));
 });

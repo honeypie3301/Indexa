@@ -2,15 +2,12 @@ import { ExternalLink } from 'lucide-react';
 import type { ModBucket, ResolvedMod, ScanMetadata } from '../types';
 
 export type PreviewTone = 'paper' | 'dark';
-export type PageSize = 'letter' | 'a4';
 
 interface ReportDocumentProps {
   metadata: ScanMetadata;
   mods: ResolvedMod[];
   tone: PreviewTone;
-  pageSize: PageSize;
   focusedModId?: string | null;
-  isPrintTarget?: boolean;
 }
 
 const BUCKET_META: Record<
@@ -82,24 +79,12 @@ export function ReportDocument({
   metadata,
   mods,
   tone,
-  pageSize,
   focusedModId = null,
-  isPrintTarget = false,
 }: ReportDocumentProps) {
   const isPaper = tone === 'paper';
-  const widthClass = isPrintTarget
-    ? 'max-w-none'
-    : isPaper
-      ? pageSize === 'a4'
-        ? 'max-w-[794px]'
-        : 'max-w-[816px]'
-      : 'max-w-[880px]';
-
   const sheetClass = isPaper
-    ? isPrintTarget
-      ? 'bg-white text-neutral-950 p-0'
-      : 'bg-white text-neutral-950 border border-neutral-300 shadow-[0_0_0_1px_rgba(255,255,255,0.08)] p-6 sm:p-10'
-    : 'bg-black text-neutral-200 px-4 py-6 sm:px-6';
+    ? 'bg-white text-neutral-950'
+    : 'bg-black text-neutral-200';
 
   const grouped = BUCKET_ORDER.map((bucket) => ({
     bucket,
@@ -110,7 +95,7 @@ export function ReportDocument({
 
   return (
     <article
-      className={`mx-auto w-full ${widthClass} ${sheetClass}`}
+      className={`w-full ${sheetClass}`}
       aria-label={`${metadata.levelName} mod scan report`}
     >
       <header
@@ -119,13 +104,18 @@ export function ReportDocument({
         }`}
       >
         <h1
-          className={`font-semibold tracking-[-0.015em] leading-tight [text-wrap:balance] ${
+          className={`flex flex-wrap items-baseline gap-x-2.5 gap-y-1 font-semibold tracking-[-0.015em] leading-tight [text-wrap:balance] ${
             isPaper
               ? 'text-[22px] sm:text-[24px] text-neutral-950'
               : 'text-[20px] sm:text-[22px] text-white'
           }`}
         >
-          {metadata.levelName}
+          <span>{metadata.levelName}</span>
+          {metadata.folderName ? (
+            <span className="font-mono font-normal text-[12px] tracking-normal text-neutral-500">
+              {metadata.folderName}
+            </span>
+          ) : null}
         </h1>
         <div
           className={`mt-2.5 flex flex-col gap-1 text-[11px] leading-[1.45] ${
@@ -235,12 +225,11 @@ export function ReportDocument({
                   {group.items.map((mod) => {
                     cardIndex += 1;
                     const isFocused = focusedModId === mod.id;
-                    const allowBreak = mod.evidence.length > 4;
                     return (
                       <section
                         key={mod.id}
                         id={`mod-card-${mod.id}`}
-                        className={`cv-card print-card ${allowBreak ? 'print-allow-break' : ''} scroll-mt-4 border ${
+                        className={`cv-card scroll-mt-4 border ${
                           isPaper
                             ? isFocused
                               ? 'border-neutral-950 bg-white'

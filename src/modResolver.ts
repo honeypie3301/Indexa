@@ -3,7 +3,9 @@ import type { DetectedMod, ModPlatformLink, ResolvedMod, ScanMetadata } from './
 
 const MODRINTH_API = 'https://api.modrinth.com/v2';
 const CACHE_STORAGE_KEY = 'indexa_resolver_cache_v2';
-const CACHE_TTL_MS = 1000 * 60 * 60 * 24;
+const CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 14;
+const MAX_CACHE_ENTRIES = 400;
+const MAX_CACHED_SUMMARY_CHARS = 180;
 const MAX_CONCURRENCY = 4;
 
 interface CacheEntry {
@@ -16,6 +18,27 @@ type CacheMap = Record<string, CacheEntry>;
 const memoryCache = new Map<string, CacheEntry>();
 let storageLoaded = false;
 
+function compactCachedLink(link: ModPlatformLink | null): ModPlatformLink | null {
+  if (!link) return null;
+  const cleanSummary = link.summary.trim();
+  const shortSummary =
+    cleanSummary.length > MAX_CACHED_SUMMARY_CHARS
+      ? `${cleanSummary.slice(0, MAX_CACHED_SUMMARY_CHARS - 1).trimEnd()}…`
+      : cleanSummary;
+  return {
+    provider: link.provider,
+    projectId: link.projectId,
+    slug: link.slug,
+    title: link.title,
+    summary: shortSummary,
+    url: link.url,
+    downloads: link.downloads,
+    environment: link.environment,
+    matchConfidence: link.matchConfidence,
+    requiredDependencies: link.requiredDependencies.slice(0, 8),
+  };
+}
+
 function loadCache(): void {
   if (storageLoaded) return;
   storageLoaded = true;
@@ -26,8 +49,8 @@ function loadCache(): void {
     const parsed = JSON.parse(raw) as CacheMap;
     const now = Date.now();
     for (const [k, v] of Object.entries(parsed)) {
-      if (v && typeof v.timestamp === 'number' && now - v.timestamp < CACHE_TTL_MS) {
-        memoryCache.set(k, v);
+      if (v && v.link && typeof v.timestamp === 'number' && now - v.timestamp < CACHE_TTL_MS) {
+        memoryCache.set(k, { timestamp: v.timestamp, link: compactCachedLink(v.link) });
       }
     }
   } catch {
@@ -35,16 +58,60 @@ function loadCache(): void {
   }
 }
 
-function saveCache(): void {
+export function setCacheEntryForTest(key: string, link: ModPlatformLink | null, timestamp = Date.now()): void {
+  loadCache();
+  memoryCache.set(key, { timestamp, link: compactCachedLink(link) });
+}
+
+export function saveCache(): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    const obj: CacheMap = {};
-    for (const [k, v] of memoryCache.entries()) {
-      obj[k] = v;
+    const now = Date.now();
+    const entries = Array.from(memoryCache.entries())
+      .filter(([, v]) => Boolean(v.link) && now - v.timestamp < CACHE_TTL_MS)
+      .sort((a, b) => b[1].timestamp - a[1].timestamp)
+      .slice(0, MAX_CACHE_ENTRIES);
+
+    if (entries.length === 0) {
+      localStorage.removeItem(CACHE_STORAGE_KEY);
+      return;
     }
-    localStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify(obj));
+
+    let limit = entries.length;
+    while (limit > 0) {
+      const obj: CacheMap = {};
+      for (let i = 0; i < limit; i += 1) {
+        const [k, v] = entries[i];
+        obj[k] = { timestamp: v.timestamp, link: compactCachedLink(v.link) };
+      }
+      try {
+        localStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify(obj));
+        return;
+      } catch {
+        limit = Math.floor(limit / 2);
+      }
+    }
   } catch {
     // ignore quota errors
+  }
+}
+
+export function getResolverCacheStats(): { entries: number; bytes: number } {
+  loadCache();
+  if (typeof localStorage === 'undefined') {
+    let entries = 0;
+    for (const v of memoryCache.values()) {
+      if (v.link) entries += 1;
+    }
+    return { entries, bytes: 0 };
+  }
+  try {
+    const raw = localStorage.getItem(CACHE_STORAGE_KEY);
+    if (!raw) return { entries: 0, bytes: 0 };
+    const parsed = JSON.parse(raw) as CacheMap;
+    return { entries: Object.keys(parsed).length, bytes: raw.length };
+  } catch {
+    return { entries: 0, bytes: 0 };
   }
 }
 
@@ -291,7 +358,7 @@ async function lookupModrinth(
             matchConfidence: confidenceFromScore(score),
             requiredDependencies,
           };
-          memoryCache.set(cacheKey, { timestamp: Date.now(), link });
+          memoryCache.set(cacheKey, { timestamp: Date.now(), link: compactCachedLink(link) });
           return { link, reachable: true };
         }
       }
@@ -382,7 +449,7 @@ async function lookupModrinth(
       requiredDependencies,
     };
 
-    memoryCache.set(cacheKey, { timestamp: Date.now(), link });
+    memoryCache.set(cacheKey, { timestamp: Date.now(), link: compactCachedLink(link) });
     return { link, reachable: true };
   } catch {
     return { link: null, reachable: false };
@@ -494,7 +561,7 @@ export async function lookupCurseForge(
       requiredDependencies: reqDeps,
     };
 
-    memoryCache.set(cacheKey, { timestamp: Date.now(), link });
+    memoryCache.set(cacheKey, { timestamp: Date.now(), link: compactCachedLink(link) });
     return { link, reachable: true };
   } catch {
     return { link: null, reachable: false };

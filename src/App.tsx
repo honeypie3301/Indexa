@@ -3,14 +3,31 @@ import { ContextMenu, type ContextMenuEntry } from './components/ContextMenu';
 import { DesktopInfoDialog } from './components/DesktopInfoDialog';
 import { LandingView } from './components/LandingView';
 import { ProxyDialog } from './components/ProxyDialog';
-import { ReportDocument, type PageSize, type PreviewTone } from './components/ReportDocument';
+import { ReportDocument, type PreviewTone } from './components/ReportDocument';
 import { WorkspaceView } from './components/WorkspaceView';
-import { buildMarkdownReport, downloadTextFile } from './reportExport';
+import { buildMarkdownReport, defaultReportBase, downloadTextFile } from './reportExport';
+import type { RecentWorldRecord } from './recentWorlds';
+import type { DiscoveredWorld } from './saveDiscovery';
+import type { DroppedSavePayload } from './scanner/dropEntries';
 import { isDesktopBridge } from './scannerBridge';
 import type { ResolvedMod } from './types';
 import { useSaveScanner } from './useSaveScanner';
 
 type Route = 'landing' | 'app';
+
+const TONE_STORAGE_KEY = 'indexa_preview_tone';
+
+function readInitialTone(): PreviewTone {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(TONE_STORAGE_KEY);
+      if (saved === 'dark') return 'dark';
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'paper';
+}
 
 function readInitialRoute(): Route {
   if (typeof window === 'undefined') return 'landing';
@@ -27,10 +44,8 @@ function setReactInputValue(el: HTMLInputElement, value: string): void {
 
 export default function App() {
   const [route, setRoute] = useState<Route>(readInitialRoute);
-  const [tone, setTone] = useState<PreviewTone>('paper');
-  const [pageSize, setPageSize] = useState<PageSize>('letter');
+  const [tone, setTone] = useState<PreviewTone>(readInitialTone);
   const [hideClientOnly, setHideClientOnly] = useState(false);
-  const [pdfName, setPdfName] = useState('world-mod-report');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [focusedModId, setFocusedModId] = useState<string | null>(null);
   const [proxyOpen, setProxyOpen] = useState(false);
@@ -50,8 +65,14 @@ export default function App() {
     scanResult,
     resolvedMods,
     errorMessage,
+    recentWorlds,
+    discoveredWorlds,
     proxyUrl,
     setProxyUrl,
+    removeRecentWorld,
+    clearRecentWorlds,
+    clearDiscoveredWorlds,
+    locateSavesFolder,
     startScan,
     reResolve,
     cancelScan,
@@ -66,14 +87,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (scanResult?.metadata.levelName) {
-      const slug = scanResult.metadata.levelName
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '');
-      if (slug) setPdfName(`${slug}-mods`);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(TONE_STORAGE_KEY, tone);
+      }
+    } catch {
+      // Ignore storage access errors
     }
-  }, [scanResult?.metadata.levelName]);
+  }, [tone]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -91,18 +112,6 @@ export default function App() {
     setRoute(next);
     window.location.hash = next === 'app' ? '#/app' : '#/';
   }, []);
-
-  const handleExportPdf = useCallback(() => {
-    const styleId = 'indexa-print-page-rule';
-    let styleEl = document.getElementById(styleId) as HTMLStyleElement | null;
-    if (!styleEl) {
-      styleEl = document.createElement('style');
-      styleEl.id = styleId;
-      document.head.appendChild(styleEl);
-    }
-    styleEl.textContent = `@page { size: ${pageSize}; margin: 14mm 14mm 16mm 14mm; }`;
-    window.print();
-  }, [pageSize]);
 
   const handleToggleSelectId = useCallback((id: string, checked: boolean) => {
     setSelectedIds((prev) => {
@@ -146,7 +155,42 @@ export default function App() {
     [startScan]
   );
 
-  const printableMods = useMemo(
+  const handleDropPayload = useCallback(
+    (payload: DroppedSavePayload) => {
+      setSelectedIds(new Set());
+      setFocusedModId(null);
+      void startScan(payload);
+    },
+    [startScan]
+  );
+
+  const handleOpenRecentWorld = useCallback(
+    (record: RecentWorldRecord) => {
+      setSelectedIds(new Set());
+      setFocusedModId(null);
+      void startScan({ kind: 'recent', record });
+    },
+    [startScan]
+  );
+
+  const handleLocateSaves = useCallback(() => {
+    void locateSavesFolder().then(({ useFallback }) => {
+      if (useFallback) {
+        folderInputRef.current?.click();
+      }
+    });
+  }, [locateSavesFolder]);
+
+  const handleOpenDiscoveredWorld = useCallback(
+    (world: DiscoveredWorld) => {
+      setSelectedIds(new Set());
+      setFocusedModId(null);
+      void startScan({ kind: 'discovered', world });
+    },
+    [startScan]
+  );
+
+  const visibleReportMods = useMemo(
     () => (hideClientOnly ? resolvedMods.filter((m) => m.environment !== 'client') : resolvedMods),
     [hideClientOnly, resolvedMods]
   );
@@ -299,34 +343,21 @@ export default function App() {
       }
       if (scanResult) {
         entries.push(
-          { type: 'item', label: 'Export PDF', hint: 'Ctrl+P', onSelect: handleExportPdf },
           {
             type: 'item',
             label: 'Export Markdown',
             onSelect: () =>
               downloadTextFile(
-                buildMarkdownReport(scanResult.metadata, printableMods),
-                `${pdfName.trim() || scanResult.metadata.levelName}.md`,
+                buildMarkdownReport(scanResult.metadata, visibleReportMods),
+                `${defaultReportBase(scanResult.metadata)}.md`,
                 'text/markdown;charset=utf-8'
               ),
           },
           { type: 'separator' },
           {
             type: 'item',
-            label: tone === 'paper' ? 'Switch to Dark View' : 'Switch to PDF Preview',
+            label: tone === 'paper' ? 'Switch to Dark View' : 'Switch to Light View',
             onSelect: () => setTone((t) => (t === 'paper' ? 'dark' : 'paper')),
-          },
-          {
-            type: 'item',
-            label: 'Page Size: US Letter',
-            checked: pageSize === 'letter',
-            onSelect: () => setPageSize('letter'),
-          },
-          {
-            type: 'item',
-            label: 'Page Size: A4',
-            checked: pageSize === 'a4',
-            onSelect: () => setPageSize('a4'),
           },
           { type: 'separator' }
         );
@@ -352,13 +383,10 @@ export default function App() {
   }, [
     route,
     scanResult,
-    printableMods,
-    pdfName,
+    visibleReportMods,
     tone,
-    pageSize,
     hideClientOnly,
     navigate,
-    handleExportPdf,
     handleRunDemo,
     handlePickFolder,
     handlePickZip,
@@ -412,10 +440,6 @@ export default function App() {
           onToggleHideClientOnly={setHideClientOnly}
           tone={tone}
           onChangeTone={setTone}
-          pageSize={pageSize}
-          onChangePageSize={setPageSize}
-          pdfName={pdfName}
-          onChangePdfName={setPdfName}
           selectedIds={selectedIds}
           onToggleSelectId={handleToggleSelectId}
           onSetSelectedIds={setSelectedIds}
@@ -427,25 +451,20 @@ export default function App() {
           onRunDemo={handleRunDemo}
           onPickFolder={handlePickFolder}
           onPickZip={handlePickZip}
-          onDropFiles={handleDropFiles}
+          onLocateSaves={handleLocateSaves}
+          onDropPayload={handleDropPayload}
+          recentWorlds={recentWorlds}
+          onOpenRecentWorld={handleOpenRecentWorld}
+          onRemoveRecentWorld={removeRecentWorld}
+          onClearRecentWorlds={clearRecentWorlds}
+          discoveredWorlds={discoveredWorlds}
+          onOpenDiscoveredWorld={handleOpenDiscoveredWorld}
+          onClearDiscoveredWorlds={clearDiscoveredWorlds}
           onCancelScan={cancelScan}
-          onExportPdf={handleExportPdf}
           onReResolve={() => void reResolve()}
           onModRowContextMenu={openModRowContextMenu}
         />
       )}
-
-      {scanResult ? (
-        <div className="print-only-sheet">
-          <ReportDocument
-            metadata={scanResult.metadata}
-            mods={printableMods}
-            tone="paper"
-            pageSize={pageSize}
-            isPrintTarget
-          />
-        </div>
-      ) : null}
 
       {proxyOpen ? (
         <ProxyDialog

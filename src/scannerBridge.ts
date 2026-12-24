@@ -4,6 +4,7 @@ import { entriesFromZipBytes, runTwoStageSaveScan } from './scanner/engine';
 import type { SaveFileEntry, ScanProgressEvent, ScanResult } from './types';
 
 export interface ScannerBridgeOptions {
+  folderName?: string;
   onProgress?: (event: ScanProgressEvent) => void;
   onPartialResult?: (result: ScanResult) => void;
   signal?: AbortSignal;
@@ -20,7 +21,8 @@ export async function pickAndScanNativeSave(
   if (picked.cancelled) {
     return { cancelled: true };
   }
-  const result = await scanSaveEntries(picked.entries, options);
+  const folderName = picked.rootDir.split(/[\\/]/).filter(Boolean).pop();
+  const result = await scanSaveEntries(picked.entries, { ...options, folderName });
   return { cancelled: false, result };
 }
 
@@ -29,6 +31,7 @@ export async function scanSaveEntries(
   options: ScannerBridgeOptions = {}
 ): Promise<ScanResult> {
   return runTwoStageSaveScan(entries, {
+    folderName: options.folderName,
     onProgress: options.onProgress,
     onPartialResult: options.onPartialResult,
     signal: options.signal,
@@ -41,7 +44,8 @@ export async function scanZipFile(
 ): Promise<ScanResult> {
   const buf = new Uint8Array(await file.arrayBuffer());
   const entries = entriesFromZipBytes(buf);
-  return scanSaveEntries(entries, options);
+  const folderName = file.name.replace(/\.zip$/i, '').trim() || undefined;
+  return scanSaveEntries(entries, { ...options, folderName });
 }
 
 export async function scanFileList(
@@ -64,5 +68,5 @@ export async function scanDemoWorld(
   options: ScannerBridgeOptions = {}
 ): Promise<ScanResult> {
   const entries = createDemoSaveEntries();
-  return scanSaveEntries(entries, options);
+  return scanSaveEntries(entries, { ...options, folderName: 'eldergrove-survival' });
 }

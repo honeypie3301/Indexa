@@ -1,7 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { resolveMods, toInitialResolvedMods } from './modResolver';
-import { pickAndScanNativeSave, scanDemoWorld, scanFileList, scanZipFile } from './scannerBridge';
-import type { ResolvedMod, ScanProgressEvent, ScanResult } from './types';
+import {
+  clearAllRecentWorlds,
+  loadRecentWorlds,
+  removeRecentWorldById,
+  upsertRecentWorld,
+  type RecentSourceKind,
+  type RecentWorldRecord,
+} from './recentWorlds';
+import {
+  discoverWorldsFromEntries,
+  pickLauncherFolderAndDiscover,
+  supportsDirectoryPicker,
+  type DiscoveredWorld,
+} from './saveDiscovery';
+import {
+  pickAndScanNativeSave,
+  scanDemoWorld,
+  scanFileList,
+  scanSaveEntries,
+  scanZipFile,
+} from './scannerBridge';
+import type { ResolvedMod, SaveFileEntry, ScanProgressEvent, ScanResult } from './types';
 
 const PROXY_STORAGE_KEY = 'indexa_curseforge_proxy_url';
 
@@ -15,12 +35,24 @@ const IDLE_PROGRESS: ScanProgressEvent = {
   elapsedMs: 0,
 };
 
+export type ScanSource =
+  | { kind: 'demo' }
+  | { kind: 'native' }
+  | { kind: 'zip'; file: File }
+  | { kind: 'files'; files: FileList | File[] }
+  | { kind: 'entries'; entries: SaveFileEntry[]; folderName?: string }
+  | { kind: 'recent'; record: RecentWorldRecord }
+  | { kind: 'discovered'; world: DiscoveredWorld };
+
 export function useSaveScanner() {
   const [status, setStatus] = useState<ScanProgressEvent['stage']>('idle');
   const [progress, setProgress] = useState<ScanProgressEvent>(IDLE_PROGRESS);
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
   const [resolvedMods, setResolvedMods] = useState<ResolvedMod[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [recentWorlds, setRecentWorlds] = useState<RecentWorldRecord[]>(loadRecentWorlds);
+  const [discoveredWorlds, setDiscoveredWorlds] = useState<DiscoveredWorld[]>([]);
+  const [activeSourceKind, setActiveSourceKind] = useState<RecentSourceKind>('folder');
   const [proxyUrl, setProxyUrlState] = useState<string>(() => {
     if (typeof localStorage === 'undefined') return '';
     return localStorage.getItem(PROXY_STORAGE_KEY) ?? '';
@@ -50,17 +82,52 @@ export function useSaveScanner() {
     }
   }, []);
 
+  const removeRecentWorld = useCallback((id: string) => {
+    setRecentWorlds((prev) => removeRecentWorldById(prev, id));
+  }, []);
+
+  const clearRecentWorlds = useCallback(() => {
+    setRecentWorlds(clearAllRecentWorlds());
+  }, []);
+
+  const clearDiscoveredWorlds = useCallback(() => {
+    setDiscoveredWorlds([]);
+  }, []);
+
   const runScan = useCallback(
-    async (
-      source:
-        | { kind: 'demo' }
-        | { kind: 'native' }
-        | { kind: 'zip'; file: File }
-        | { kind: 'files'; files: FileList | File[] }
-    ) => {
+    async (source: ScanSource) => {
       abortRef.current?.abort();
+
+      if (source.kind === 'recent') {
+        const rec = source.record;
+        const restored: ScanResult = {
+          metadata: rec.metadata,
+          mods: rec.mods,
+        };
+        setErrorMessage(null);
+        setActiveSourceKind(rec.sourceKind);
+        setScanResult(restored);
+        setResolvedMods(rec.mods);
+        setStatus('complete');
+        setProgress({
+          stage: 'complete',
+          message: `Reopened recent world · ${rec.mods.length} mods`,
+          filesDone: rec.metadata.totalMcaFiles,
+          filesTotal: rec.metadata.totalMcaFiles,
+          chunksScanned: rec.metadata.totalChunksScanned,
+          blockEntitiesScanned: rec.metadata.totalBlockEntitiesScanned,
+          elapsedMs: rec.metadata.elapsedMs,
+        });
+        setRecentWorlds((prev) => upsertRecentWorld(prev, restored, rec.mods, rec.sourceKind));
+        return;
+      }
+
       const controller = new AbortController();
       abortRef.current = controller;
+
+      const sourceKind: RecentSourceKind =
+        source.kind === 'demo' ? 'demo' : source.kind === 'zip' ? 'zip' : 'folder';
+      setActiveSourceKind(sourceKind);
 
       setErrorMessage(null);
       setStatus('metadata');
@@ -96,12 +163,57 @@ export function useSaveScanner() {
           result = native.result;
         } else if (source.kind === 'zip') {
           result = await scanZipFile(source.file, bridgeOptions);
+        } else if (source.kind === 'discovered') {
+          const entries = await source.world.loadEntries();
+          result = await scanSaveEntries(entries, {
+            ...bridgeOptions,
+            folderName: source.world.folderName,
+          });
+        } else if (source.kind === 'entries') {
+          const discovery = await discoverWorldsFromEntries(source.entries);
+          if (discovery.mode === 'multi') {
+            setDiscoveredWorlds(discovery.worlds);
+            setScanResult(null);
+            setResolvedMods([]);
+            setStatus('idle');
+            setProgress({
+              ...IDLE_PROGRESS,
+              message: `Located ${discovery.worlds.length} saves — choose a world to scan`,
+            });
+            return;
+          }
+          result = await scanSaveEntries(source.entries, {
+            ...bridgeOptions,
+            folderName: source.folderName,
+          });
         } else {
+          const arr = Array.from(source.files);
+          if (!(arr.length === 1 && /\.zip$/i.test(arr[0].name))) {
+            const entries: SaveFileEntry[] = arr.map((f) => ({
+              path: (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name,
+              size: f.size,
+              readBytes: async () => new Uint8Array(await f.arrayBuffer()),
+            }));
+            const discovery = await discoverWorldsFromEntries(entries);
+            if (discovery.mode === 'multi') {
+              setDiscoveredWorlds(discovery.worlds);
+              setScanResult(null);
+              setResolvedMods([]);
+              setStatus('idle');
+              setProgress({
+                ...IDLE_PROGRESS,
+                message: `Located ${discovery.worlds.length} saves — choose a world to scan`,
+              });
+              return;
+            }
+          }
           result = await scanFileList(source.files, bridgeOptions);
         }
 
+        const initialResolved = toInitialResolvedMods(result.mods);
         setScanResult(result);
-        setResolvedMods(toInitialResolvedMods(result.mods));
+        setResolvedMods(initialResolved);
+        setRecentWorlds((prev) => upsertRecentWorld(prev, result, initialResolved, sourceKind));
 
         if (controller.signal.aborted) {
           setStatus('cancelled');
@@ -133,6 +245,7 @@ export function useSaveScanner() {
         });
 
         setResolvedMods(resolved);
+        setRecentWorlds((prev) => upsertRecentWorld(prev, result, resolved, sourceKind));
         setStatus(controller.signal.aborted ? 'cancelled' : 'complete');
         setProgress((prev) => ({
           ...prev,
@@ -143,6 +256,8 @@ export function useSaveScanner() {
         }));
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to scan save files.';
+        setScanResult(null);
+        setResolvedMods([]);
         setErrorMessage(msg);
         setStatus('error');
         setProgress((prev) => ({ ...prev, stage: 'error', message: msg }));
@@ -150,6 +265,37 @@ export function useSaveScanner() {
     },
     [proxyUrl]
   );
+
+  const locateSavesFolder = useCallback(async (): Promise<{ useFallback: boolean }> => {
+    if (!supportsDirectoryPicker()) {
+      return { useFallback: true };
+    }
+    const res = await pickLauncherFolderAndDiscover();
+    if (res.cancelled) {
+      return { useFallback: false };
+    }
+    if (res.singleEntries) {
+      await runScan({
+        kind: 'entries',
+        entries: res.singleEntries,
+        folderName: res.singleFolderName,
+      });
+      return { useFallback: false };
+    }
+    setDiscoveredWorlds(res.worlds);
+    if (res.worlds.length > 0) {
+      setErrorMessage(null);
+      setStatus('idle');
+      setProgress({
+        ...IDLE_PROGRESS,
+        message: `Located ${res.worlds.length} saves — choose a world to scan`,
+      });
+    } else {
+      setErrorMessage('No worlds containing level.dat were found inside that folder.');
+      setStatus('error');
+    }
+    return { useFallback: false };
+  }, [runScan]);
 
   const reResolve = useCallback(async () => {
     if (!scanResult) return;
@@ -181,8 +327,9 @@ export function useSaveScanner() {
       },
     });
     setResolvedMods(resolved);
+    setRecentWorlds((prev) => upsertRecentWorld(prev, scanResult, resolved, activeSourceKind));
     setStatus(controller.signal.aborted ? 'cancelled' : 'complete');
-  }, [scanResult, proxyUrl]);
+  }, [scanResult, proxyUrl, activeSourceKind]);
 
   const cancelScan = useCallback(() => {
     abortRef.current?.abort();
@@ -209,8 +356,14 @@ export function useSaveScanner() {
     scanResult,
     resolvedMods,
     errorMessage,
+    recentWorlds,
+    discoveredWorlds,
     proxyUrl,
     setProxyUrl,
+    removeRecentWorld,
+    clearRecentWorlds,
+    clearDiscoveredWorlds,
+    locateSavesFolder,
     startScan: runScan,
     reResolve,
     cancelScan,
