@@ -177,13 +177,192 @@ fn is_client_only_mod(id: &str) -> bool {
 
 fn normalize_mod_id(raw: &str) -> Option<String> {
     let low = raw.trim().to_ascii_lowercase();
-    let stripped = low.strip_prefix("mod:").unwrap_or(&low);
+    let stripped = low
+        .strip_prefix("mod:")
+        .or_else(|| low.strip_prefix("mod/"))
+        .unwrap_or(&low);
     let ns = stripped.split(':').next()?;
     if is_valid_ns(ns) {
         Some(ns.to_string())
     } else {
         None
     }
+}
+
+fn normalize_alias_key(id: &str) -> String {
+    let mut s = id.trim().to_ascii_lowercase();
+    if let Some(stripped) = s.strip_prefix("mr_") {
+        s = stripped.to_string();
+    }
+    // Strip trailing _v<digits>[._<digits>]*
+    if let Some(pos) = s.rfind("_v") {
+        let suffix = &s[pos + 2..];
+        if !suffix.is_empty()
+            && suffix.as_bytes()[0].is_ascii_digit()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'_')
+        {
+            s.truncate(pos);
+        }
+    }
+    s.replace(['-', '_'], "")
+}
+
+fn known_namespace_alias(ns: &str) -> Option<&'static str> {
+    match ns {
+        "nova_structures" | "dungeons_and_taverns" => Some("mr_dungeons_andtaverns"),
+        "incendium" => Some("mr_incendium"),
+        "nullscape" => Some("mr_nullscape"),
+        "terralith" => Some("mr_terralith"),
+        "structory" => Some("mr_structory"),
+        "tectonic" => Some("mr_tectonic"),
+        "geophilic" => Some("mr_geophilic"),
+        "ctov" => Some("mr_choice_theorems_overhauled_village"),
+        "betterdeserttemples" => Some("yungsbetterdeserttemples"),
+        "betterdungeons" => Some("yungsbetterdungeons"),
+        "betterstrongholds" => Some("yungsbetterstrongholds"),
+        "bettermineshafts" => Some("yungsbettermineshafts"),
+        "betterfortresses" => Some("yungsbetterfortresses"),
+        "betterjungletemples" => Some("yungsbetterjungletemples"),
+        "betteroceanmonuments" => Some("yungsbetteroceanmonuments"),
+        "betterwitchhuts" => Some("yungsbetterwitchhuts"),
+        "betterendisland" => Some("yungsbetterendisland"),
+        "rei" => Some("roughlyenoughitems"),
+        "xaerominimap" => Some("xaeros-minimap"),
+        "xaeroworldmap" => Some("xaeros-world-map"),
+        "distant_horizons" => Some("distanthorizons"),
+        "towns_and_towers" => Some("towns-and-towers"),
+        _ => None,
+    }
+}
+
+fn resolve_canonical_alias(id: &str, active_ids: &HashSet<String>) -> String {
+    let low = id.to_ascii_lowercase();
+    if active_ids.contains(&low) {
+        return low;
+    }
+    if let Some(mapped) = known_namespace_alias(&low) {
+        if active_ids.contains(mapped) {
+            return mapped.to_string();
+        }
+        let norm_mapped = normalize_alias_key(mapped);
+        for active in active_ids {
+            if normalize_alias_key(active) == norm_mapped {
+                return active.clone();
+            }
+        }
+        return mapped.to_string();
+    }
+    let norm = normalize_alias_key(&low);
+    for active in active_ids {
+        if normalize_alias_key(active) == norm {
+            return active.clone();
+        }
+    }
+    low
+}
+
+fn should_collapse_bundled_submodule(mod_id: &str, active_ids: &HashSet<String>) -> bool {
+    let low = mod_id.to_ascii_lowercase();
+    if low.starts_with("fabric_")
+        && low != "fabric_api"
+        && (active_ids.contains("forgified_fabric_api")
+            || active_ids.contains("fabric_api")
+            || active_ids.contains("fabric-api"))
+    {
+        return true;
+    }
+    if low.starts_with("c2me_") && low != "c2me" && active_ids.contains("c2me") {
+        return true;
+    }
+    false
+}
+
+fn known_sibling_mod_id(rel_low: &str) -> Option<(&'static str, &'static str)> {
+    let top = rel_low.split('/').next()?;
+    match top {
+        "computercraft" => Some(("computercraft", "computercraft")),
+        "betterdeserttemples" => Some(("betterdeserttemples", "betterdeserttemples")),
+        "exposures" => Some(("exposure", "exposures")),
+        "baritone" => Some(("baritone", "baritone")),
+        "xaeromap.txt" => Some(("xaeroworldmap", "xaeromap.txt")),
+        "journeymap" => Some(("journeymap", "journeymap")),
+        "ftbquests" => Some(("ftbquests", "ftbquests")),
+        "ftbchunks" => Some(("ftbchunks", "ftbchunks")),
+        "ae2" => Some(("ae2", "ae2")),
+        "compactmachines" => Some(("compactmachines", "compactmachines")),
+        _ => None,
+    }
+}
+
+fn is_map_dat_file(fname_low: &str) -> bool {
+    if let Some(mid) = fname_low.strip_prefix("map_").and_then(|s| s.strip_suffix(".dat")) {
+        return !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_world_data_dat(rel_low: &str, fname_low: &str) -> bool {
+    if !fname_low.ends_with(".dat") || fname_low.ends_with("_old.dat") || is_map_dat_file(fname_low) {
+        return false;
+    }
+    if rel_low.starts_with("datapacks/") || rel_low.contains("/datapacks/") {
+        return false;
+    }
+    rel_low.starts_with("data/") || rel_low.contains("/data/")
+}
+
+fn parse_region_coords(fname: &str) -> Option<(i32, i32)> {
+    let inner = fname.strip_prefix("r.")?.strip_suffix(".mca")?;
+    let (rx, rz) = inner.split_once('.')?;
+    Some((rx.parse::<i32>().ok()?, rz.parse::<i32>().ok()?))
+}
+
+fn scan_datapack_zip_bytes(bytes: &[u8], location: &str, collector: &mut Collector) {
+    let cur = IoCursor::new(bytes);
+    let Ok(mut z) = zip::ZipArchive::new(cur) else {
+        return;
+    };
+    let mut seen_ns = HashSet::new();
+    for i in 0..z.len() {
+        let Ok(zf) = z.by_index(i) else {
+            continue;
+        };
+        let name = zf.name().replace('\\', "/");
+        if let Some(pos) = name.find("data/") {
+            let after = &name[pos + 5..];
+            if let Some(ns) = after.split('/').next() {
+                if let Some(mod_id) = normalize_mod_id(ns) {
+                    if seen_ns.insert(mod_id.clone()) {
+                        collector.add(mod_id.clone(), "datapacks/", location, format!("{mod_id}:*"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_config_mod_id(rel_low: &str, fname_low: &str) -> Option<String> {
+    let in_cfg = rel_low.starts_with("serverconfig/")
+        || rel_low.starts_with("defaultconfigs/")
+        || rel_low.contains("/serverconfig/")
+        || rel_low.contains("/defaultconfigs/");
+    if !in_cfg || !fname_low.ends_with(".toml") {
+        return None;
+    }
+    let mut base = fname_low.trim_end_matches(".toml");
+    // Strip trailing backup index like -1, -2
+    if let Some((head, tail)) = base.rsplit_once('-') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            base = head;
+        }
+    }
+    let id_guess = base
+        .trim_end_matches("-server")
+        .trim_end_matches("-common")
+        .trim_end_matches("-client");
+    normalize_mod_id(id_guess)
 }
 
 /// Fast zero-allocation pre-filter that returns the lowercase namespace slice & rest when valid.
@@ -434,16 +613,31 @@ fn parse_level_dat(bytes: &[u8], collector: &mut Collector, meta: &mut ScanMetad
                 }
             }
         }
-        if let Some(packs) = data
-            .get("DataPacks")
-            .and_then(|d| d.get("Enabled"))
-            .and_then(Tag::as_list)
-        {
-            for p in packs {
-                if let Some(s) = p.as_str() {
-                    if let Some(id) = normalize_mod_id(s) {
-                        collector.active_ids.insert(id.clone());
-                        collector.add(id, "level.dat datapacks", "level.dat (DataPacks)", s.to_string());
+        if let Some(dp) = data.get("DataPacks") {
+            if let Some(packs) = dp.get("Enabled").and_then(Tag::as_list) {
+                for p in packs {
+                    if let Some(s) = p.as_str() {
+                        if let Some(id) = normalize_mod_id(s) {
+                            collector.active_ids.insert(id.clone());
+                            collector.add(id, "level.dat datapacks", "level.dat (DataPacks)", s.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(packs) = dp.get("Disabled").and_then(Tag::as_list) {
+                for p in packs {
+                    if let Some(s) = p.as_str() {
+                        let low = s.to_ascii_lowercase();
+                        if low.starts_with("mod:") || low.starts_with("mod/") {
+                            if let Some(id) = normalize_mod_id(s) {
+                                collector.add(
+                                    id,
+                                    "level.dat datapacks (disabled)",
+                                    "level.dat (DataPacks.Disabled)",
+                                    s.to_string(),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -536,8 +730,23 @@ fn scan_json_keys(text: &str, source: &'static str, location: &str, out: &mut Co
     out.merge_file(fc, location);
 }
 
+fn decode_chunk_payload(comp_type: u8, data: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    match comp_type {
+        1 => GzDecoder::new(data).read_to_end(out).is_ok(),
+        2 => ZlibDecoder::new(data).read_to_end(out).is_ok(),
+        3 => {
+            out.extend_from_slice(data);
+            true
+        }
+        _ => false,
+    }
+}
+
 fn scan_mca_reader<R: Read + Seek>(
     reader: &mut R,
+    region_coords: Option<(i32, i32)>,
+    read_external: Option<&dyn Fn(i32, i32) -> Option<Vec<u8>>>,
     chunks_counter: &AtomicUsize,
     be_counter: &AtomicUsize,
 ) -> FileCollector {
@@ -548,7 +757,7 @@ fn scan_mca_reader<R: Read + Seek>(
     }
 
     // Sort active chunk entries by sector_offset ascending for sequential disk reads.
-    let mut offsets: Vec<u64> = Vec::with_capacity(256);
+    let mut offsets: Vec<(u64, usize)> = Vec::with_capacity(256);
     for i in 0..1024 {
         let entry = u32::from_be_bytes([
             header[i * 4],
@@ -559,10 +768,10 @@ fn scan_mca_reader<R: Read + Seek>(
         let sector_offset = (entry >> 8) as u64;
         let sector_count = entry & 0xff;
         if sector_offset != 0 && sector_count != 0 {
-            offsets.push(sector_offset * 4096);
+            offsets.push((sector_offset * 4096, i));
         }
     }
-    offsets.sort_unstable();
+    offsets.sort_unstable_by_key(|&(off, _)| off);
 
     let mut comp_buf = Vec::with_capacity(16 * 1024);
     let mut raw_buf = Vec::with_capacity(64 * 1024);
@@ -570,7 +779,7 @@ fn scan_mca_reader<R: Read + Seek>(
     let mut local_chunks = 0usize;
     let mut local_bes = 0usize;
 
-    for byte_offset in offsets {
+    for (byte_offset, chunk_idx) in offsets {
         if reader.seek(SeekFrom::Start(byte_offset)).is_err() {
             continue;
         }
@@ -578,22 +787,31 @@ fn scan_mca_reader<R: Read + Seek>(
             continue;
         }
         let len = u32::from_be_bytes([len_hdr[0], len_hdr[1], len_hdr[2], len_hdr[3]]) as usize;
-        if len <= 1 || len > 16 * 1024 * 1024 {
-            continue;
-        }
-        comp_buf.resize(len - 1, 0);
-        if reader.read_exact(&mut comp_buf).is_err() {
-            continue;
-        }
-        raw_buf.clear();
-        let ok = match len_hdr[4] {
-            1 => GzDecoder::new(&comp_buf[..]).read_to_end(&mut raw_buf).is_ok(),
-            2 => ZlibDecoder::new(&comp_buf[..]).read_to_end(&mut raw_buf).is_ok(),
-            3 => {
-                raw_buf.extend_from_slice(&comp_buf);
-                true
+        let comp_flag = len_hdr[4];
+        let is_external = (comp_flag & 0x80) != 0;
+        let comp_type = comp_flag & 0x7f;
+
+        let ok = if is_external {
+            if let (Some((rx, rz)), Some(fetcher)) = (region_coords, read_external) {
+                let cx = rx * 32 + (chunk_idx as i32 & 31);
+                let cz = rz * 32 + (chunk_idx as i32 >> 5);
+                if let Some(ext_bytes) = fetcher(cx, cz) {
+                    decode_chunk_payload(comp_type, &ext_bytes, &mut raw_buf)
+                } else {
+                    false
+                }
+            } else {
+                false
             }
-            _ => false,
+        } else {
+            if len <= 1 || len > 16 * 1024 * 1024 {
+                continue;
+            }
+            comp_buf.resize(len - 1, 0);
+            if reader.read_exact(&mut comp_buf).is_err() {
+                continue;
+            }
+            decode_chunk_payload(comp_type, &comp_buf, &mut raw_buf)
         };
         if !ok {
             continue;
@@ -602,6 +820,22 @@ fn scan_mca_reader<R: Read + Seek>(
         if let Some(root) = parse_nbt_strings(&raw_buf) {
             // 1.13-1.17 Anvil chunks wrap chunk data inside `Level`; 1.18+ places fields at root.
             let level = root.get("Level").unwrap_or(&root);
+            // Chunk-level mod attachments / capabilities (NeoForge, Forge, Cardinal Components, Fabric)
+            for att_key in [
+                "neoforge:attachments",
+                "ForgeCaps",
+                "cardinal_components",
+                "fabric:attachments",
+            ] {
+                if let Some(att) = level.get(att_key) {
+                    collect_nbt_hits_file(att, "chunk attachments", &mut out);
+                }
+                if root.get("Level").is_some() {
+                    if let Some(att) = root.get(att_key) {
+                        collect_nbt_hits_file(att, "chunk attachments", &mut out);
+                    }
+                }
+            }
             if let Some(bes) = level
                 .get("block_entities")
                 .or_else(|| level.get("TileEntities"))
@@ -730,18 +964,57 @@ fn finalize_result(collector: Collector, mut meta: ScanMetadata, started: Instan
     meta.skipped_binary_caches.dedup();
 
     let has_active_list = !collector.active_ids.is_empty();
-    let total_hits_map = collector.total_hits;
     let active_ids = collector.active_ids;
-    let versions = collector.versions;
 
-    let mut mods: Vec<DetectedMod> = collector
-        .evidence
+    // Merge namespace aliases (e.g. nova_structures -> mr_dungeons_andtaverns) after active_ids is complete
+    // and collapse bundled sub-modules (fabric_* / c2me_*).
+    let mut merged_hits: HashMap<String, usize> = HashMap::new();
+    let mut merged_versions: HashMap<String, String> = collector.versions;
+    let mut merged_evidence: HashMap<String, Vec<EvidenceRecord>> = HashMap::new();
+
+    for (raw_id, ev_list) in collector.evidence {
+        let canonical = resolve_canonical_alias(&raw_id, &active_ids);
+        if should_collapse_bundled_submodule(&canonical, &active_ids) {
+            continue;
+        }
+        let raw_total = collector
+            .total_hits
+            .get(&raw_id)
+            .copied()
+            .unwrap_or_else(|| ev_list.iter().map(|e| e.hit_count).sum());
+        *merged_hits.entry(canonical.clone()).or_insert(0) += raw_total;
+        if !merged_versions.contains_key(&canonical) {
+            if let Some(v) = merged_versions.get(&raw_id).cloned() {
+                merged_versions.insert(canonical.clone(), v);
+            }
+        }
+        let target = merged_evidence.entry(canonical).or_default();
+        for rec in ev_list {
+            if let Some(existing) = target
+                .iter_mut()
+                .find(|e| e.source == rec.source && e.location == rec.location)
+            {
+                existing.hit_count += rec.hit_count;
+                for s in rec.samples {
+                    if existing.samples.len() < MAX_SAMPLES_PER_RECORD
+                        && !existing.samples.contains(&s)
+                    {
+                        existing.samples.push(s);
+                    }
+                }
+            } else {
+                target.push(rec);
+            }
+        }
+    }
+
+    let mut mods: Vec<DetectedMod> = merged_evidence
         .into_iter()
         .map(|(id, mut evidence)| {
             evidence.sort_by(|a, b| b.hit_count.cmp(&a.hit_count));
             evidence.truncate(MAX_EVIDENCE_PER_MOD);
             evidence.shrink_to_fit();
-            let total_hits = total_hits_map
+            let total_hits = merged_hits
                 .get(&id)
                 .copied()
                 .unwrap_or_else(|| evidence.iter().map(|e| e.hit_count).sum());
@@ -755,7 +1028,7 @@ fn finalize_result(collector: Collector, mut meta: ScanMetadata, started: Instan
                 ModBucket::Active
             };
             DetectedMod {
-                detected_version: versions.get(&id).cloned(),
+                detected_version: merged_versions.get(&id).cloned(),
                 is_client_only: is_client_only_mod(&id),
                 id,
                 bucket,
@@ -876,13 +1149,32 @@ pub fn scan_path(
             meta.skipped_binary_caches.push(fname.to_string());
             continue;
         }
+        if let Some((mod_id, label)) = known_sibling_mod_id(&low) {
+            collector.add(mod_id.to_string(), "sibling folder", label, rel.clone());
+        }
+        if let Some(after) = low.strip_prefix("dimensions/") {
+            let mut parts = after.split('/');
+            if let (Some(ns), Some(dim)) = (parts.next(), parts.next()) {
+                if !ns.is_empty() && !dim.is_empty() {
+                    let dim_id = format!("{ns}:{dim}");
+                    if !meta.dimensions.contains(&dim_id) {
+                        meta.dimensions.push(dim_id.clone());
+                    }
+                    if let Some(mod_id) = normalize_mod_id(ns) {
+                        collector.add(mod_id, "dimensions/", &format!("dimensions/{ns}/{dim}/"), dim_id);
+                    }
+                }
+            }
+        }
         if low == "level.dat" {
             if let Ok(bytes) = fs::read(fp) {
                 parse_level_dat(&bytes, &mut collector, &mut meta);
             }
         } else if low.ends_with(".mca") {
             mca_files.push((fp.clone(), rel));
-        } else if low.ends_with(".dat") && (low.starts_with("data/") || low.starts_with("playerdata/")) {
+        } else if is_world_data_dat(&low, &fname.to_ascii_lowercase())
+            || (low.ends_with(".dat") && !low.ends_with("_old.dat") && low.starts_with("playerdata/"))
+        {
             if let Ok(bytes) = fs::read(fp) {
                 let mut raw = Vec::new();
                 let nbt_bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
@@ -910,15 +1202,20 @@ pub fn scan_path(
                 };
                 scan_json_keys(&text, src, &rel, &mut collector);
             }
-        } else if low.starts_with("serverconfig/") && low.ends_with(".toml") {
-            let base = fname.trim_end_matches(".toml");
-            let id_guess = base
-                .trim_end_matches("-server")
-                .trim_end_matches("-common")
-                .trim_end_matches("-client");
-            if let Some(mod_id) = normalize_mod_id(id_guess) {
-                collector.add(mod_id.clone(), "serverconfig/", &rel, mod_id);
+        } else if low.starts_with("datapacks/") {
+            if low.ends_with(".zip") {
+                if let Ok(bytes) = fs::read(fp) {
+                    scan_datapack_zip_bytes(&bytes, &rel, &mut collector);
+                }
+            } else if let Some(pos) = low.find("/data/") {
+                if let Some(ns) = low[pos + 6..].split('/').next() {
+                    if let Some(mod_id) = normalize_mod_id(ns) {
+                        collector.add(mod_id, "datapacks/", &rel, rel.clone());
+                    }
+                }
             }
+        } else if let Some(mod_id) = extract_config_mod_id(&low, &fname.to_ascii_lowercase()) {
+            collector.add(mod_id.clone(), "serverconfig/", &rel, mod_id);
         }
     }
     drop(files);
@@ -941,7 +1238,22 @@ pub fn scan_path(
                 .fold(Collector::default, |mut acc, (fp, rel)| {
                     if let Ok(file) = File::open(fp) {
                         let mut reader = BufReader::with_capacity(64 * 1024, file);
-                        let fc = scan_mca_reader(&mut reader, &chunks_counter, &be_counter);
+                        let coords = fp
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .and_then(parse_region_coords);
+                        let parent = fp.parent();
+                        let ext_fetcher = |cx: i32, cz: i32| -> Option<Vec<u8>> {
+                            let dir = parent?;
+                            fs::read(dir.join(format!("c.{cx}.{cz}.mcc"))).ok()
+                        };
+                        let fc = scan_mca_reader(
+                            &mut reader,
+                            coords,
+                            Some(&ext_fetcher),
+                            &chunks_counter,
+                            &be_counter,
+                        );
                         acc.merge_file(fc, rel);
                     }
                     let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -967,7 +1279,22 @@ pub fn scan_path(
         for (fp, rel) in &mca_files {
             if let Ok(file) = File::open(fp) {
                 let mut reader = BufReader::with_capacity(64 * 1024, file);
-                let fc = scan_mca_reader(&mut reader, &chunks_counter, &be_counter);
+                let coords = fp
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(parse_region_coords);
+                let parent = fp.parent();
+                let ext_fetcher = |cx: i32, cz: i32| -> Option<Vec<u8>> {
+                    let dir = parent?;
+                    fs::read(dir.join(format!("c.{cx}.{cz}.mcc"))).ok()
+                };
+                let fc = scan_mca_reader(
+                    &mut reader,
+                    coords,
+                    Some(&ext_fetcher),
+                    &chunks_counter,
+                    &be_counter,
+                );
                 acc.merge_file(fc, rel);
             }
             let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1031,6 +1358,31 @@ fn scan_zip(
     let be_counter = AtomicUsize::new(0);
     let mut buf = Vec::with_capacity(64 * 1024);
 
+    // Pre-index root prefix (directory containing level.dat) and any external .mcc chunks
+    let mut root_prefix = String::new();
+    let mut mcc_entries: HashMap<String, usize> = HashMap::new();
+    for i in 0..total {
+        if let Ok(zf) = archive.by_index(i) {
+            if zf.is_dir() {
+                continue;
+            }
+            let name = zf.name().replace('\\', "/");
+            let low = name.to_ascii_lowercase();
+            if root_prefix.is_empty() {
+                if low == "level.dat" {
+                    root_prefix.clear();
+                } else if let Some(pos) = low.rfind("/level.dat") {
+                    if pos + 10 == low.len() {
+                        root_prefix = format!("{}/", &name[..pos]);
+                    }
+                }
+            }
+            if low.ends_with(".mcc") {
+                mcc_entries.insert(low, i);
+            }
+        }
+    }
+
     for i in 0..total {
         let Ok(mut zf) = archive.by_index(i) else {
             continue;
@@ -1039,7 +1391,18 @@ fn scan_zip(
             continue;
         }
         let name = zf.name().replace('\\', "/");
-        let low = name.to_ascii_lowercase();
+        let rel = if !root_prefix.is_empty() && name.starts_with(&root_prefix) {
+            &name[root_prefix.len()..]
+        } else {
+            name.as_str()
+        };
+        let low = rel.to_ascii_lowercase();
+        let full_low = name.to_ascii_lowercase();
+        let fname = Path::new(rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(rel);
+        let fname_low = fname.to_ascii_lowercase();
         if i % 8 == 0 || i + 1 == total {
             on_progress(ScanProgress {
                 stage: "deep_mca".into(),
@@ -1051,18 +1414,38 @@ fn scan_zip(
             });
         }
         if low.ends_with(".sqlite") || low.ends_with(".sqlite-wal") || low.ends_with(".sqlite-shm") {
-            let fname = Path::new(&name)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&name);
             meta.skipped_binary_caches.push(fname.to_string());
+            continue;
+        }
+        if let Some((mod_id, label)) = known_sibling_mod_id(&low) {
+            if !meta.sibling_folders.iter().any(|s| s.eq_ignore_ascii_case(label)) {
+                meta.sibling_folders.push(label.to_string());
+            }
+            collector.add(mod_id.to_string(), "sibling folder", label, rel.to_string());
+        }
+        if let Some(after) = low.strip_prefix("dimensions/") {
+            let mut parts = after.split('/');
+            if let (Some(ns), Some(dim)) = (parts.next(), parts.next()) {
+                if !ns.is_empty() && !dim.is_empty() {
+                    let dim_id = format!("{ns}:{dim}");
+                    if !meta.dimensions.contains(&dim_id) {
+                        meta.dimensions.push(dim_id.clone());
+                    }
+                    if let Some(mod_id) = normalize_mod_id(ns) {
+                        collector.add(mod_id, "dimensions/", &format!("dimensions/{ns}/{dim}/"), dim_id);
+                    }
+                }
+            }
+        }
+        if low.ends_with(".mcc") {
             continue;
         }
         buf.clear();
         if zf.read_to_end(&mut buf).is_err() {
             continue;
         }
-        if low.ends_with("/level.dat") || low == "level.dat" {
+        drop(zf);
+        if low == "level.dat" || full_low.ends_with("/level.dat") {
             if let Some((dir, _)) = name.rsplit_once('/') {
                 if let Some(inner) = dir.rsplit('/').next() {
                     if !inner.is_empty() {
@@ -1073,13 +1456,77 @@ fn scan_zip(
             parse_level_dat(&buf, &mut collector, &mut meta);
         } else if low.ends_with(".mca") {
             meta.total_mca_files += 1;
+            let coords = parse_region_coords(fname);
+            let dir_low = full_low
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default();
             let mut cur = IoCursor::new(buf.as_slice());
-            let fc = scan_mca_reader(&mut cur, &chunks_counter, &be_counter);
+            let archive_ref = std::cell::RefCell::new(&mut archive);
+            let ext_fetcher = |cx: i32, cz: i32| -> Option<Vec<u8>> {
+                let key = if dir_low.is_empty() {
+                    format!("c.{cx}.{cz}.mcc")
+                } else {
+                    format!("{dir_low}/c.{cx}.{cz}.mcc")
+                };
+                let idx = *mcc_entries.get(&key)?;
+                let mut arch = archive_ref.borrow_mut();
+                let mut ext_zf = arch.by_index(idx).ok()?;
+                let mut ext_buf = Vec::new();
+                ext_zf.read_to_end(&mut ext_buf).ok()?;
+                Some(ext_buf)
+            };
+            let fc = scan_mca_reader(
+                &mut cur,
+                coords,
+                if mcc_entries.is_empty() {
+                    None
+                } else {
+                    Some(&ext_fetcher)
+                },
+                &chunks_counter,
+                &be_counter,
+            );
             collector.merge_file(fc, &name);
-        } else if low.ends_with(".json") && (low.contains("/advancements/") || low.contains("/stats/")) {
+        } else if is_world_data_dat(&low, &fname_low)
+            || (low.ends_with(".dat") && !low.ends_with("_old.dat") && low.starts_with("playerdata/"))
+        {
+            let mut raw = Vec::new();
+            let nbt_bytes = if buf.starts_with(&[0x1f, 0x8b]) {
+                GzDecoder::new(buf.as_slice()).read_to_end(&mut raw).ok().map(|_| raw.as_slice())
+            } else {
+                Some(buf.as_slice())
+            };
+            if let Some(nb) = nbt_bytes {
+                if let Some(tag) = parse_nbt_strings(nb) {
+                    let src = if low.starts_with("playerdata/") {
+                        "playerdata/"
+                    } else {
+                        "data/*.dat"
+                    };
+                    collect_nbt_hits(&tag, src, rel, &mut collector);
+                }
+            }
+        } else if low.ends_with(".json") && (low.starts_with("advancements/") || low.starts_with("stats/")) {
             let text = String::from_utf8_lossy(&buf);
-            let src = if low.contains("/advancements/") { "advancements/" } else { "stats/" };
+            let src = if low.starts_with("advancements/") {
+                "advancements/"
+            } else {
+                "stats/"
+            };
             scan_json_keys(&text, src, &name, &mut collector);
+        } else if low.starts_with("datapacks/") {
+            if low.ends_with(".zip") {
+                scan_datapack_zip_bytes(&buf, rel, &mut collector);
+            } else if let Some(pos) = low.find("/data/") {
+                if let Some(ns) = low[pos + 6..].split('/').next() {
+                    if let Some(mod_id) = normalize_mod_id(ns) {
+                        collector.add(mod_id, "datapacks/", rel, rel.to_string());
+                    }
+                }
+            }
+        } else if let Some(mod_id) = extract_config_mod_id(&low, &fname_low) {
+            collector.add(mod_id.clone(), "serverconfig/", rel, mod_id);
         }
     }
 

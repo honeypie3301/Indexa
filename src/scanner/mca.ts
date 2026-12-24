@@ -64,12 +64,19 @@ function decompressChunkPayload(bytes: Uint8Array, compressionType: number): Uin
   return null;
 }
 
+function parseRegionCoords(fileName: string): [number, number] | null {
+  const m = fileName.match(/^r\.(-?\d+)\.(-?\d+)\.mca$/i);
+  if (!m) return null;
+  return [Number.parseInt(m[1], 10), Number.parseInt(m[2], 10)];
+}
+
 export function scanMcaBytes(
   bytes: Uint8Array,
   fileName: string,
   group: McaFileGroup,
   onHit: (hit: McaHit) => void,
-  shouldAbort?: () => boolean
+  shouldAbort?: () => boolean,
+  externalChunks?: Map<string, Uint8Array>
 ): McaScanStats {
   const stats: McaScanStats = { chunksScanned: 0, blockEntitiesScanned: 0 };
   if (bytes.byteLength < SECTOR_BYTES * 2) {
@@ -77,6 +84,7 @@ export function scanMcaBytes(
   }
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const regionCoords = parseRegionCoords(fileName);
 
   for (let i = 0; i < HEADER_ENTRIES; i += 1) {
     if (shouldAbort?.()) break;
@@ -90,10 +98,22 @@ export function scanMcaBytes(
     if (byteStart + 5 > bytes.byteLength) continue;
 
     const length = view.getUint32(byteStart, false);
-    if (length <= 1 || byteStart + 4 + length > bytes.byteLength) continue;
+    const compFlag = bytes[byteStart + 4];
+    const isExternal = (compFlag & 0x80) !== 0;
+    const compressionType = compFlag & 0x7f;
 
-    const compressionType = bytes[byteStart + 4];
-    const compressedSlice = bytes.subarray(byteStart + 5, byteStart + 4 + length);
+    let compressedSlice: Uint8Array | null = null;
+    if (isExternal) {
+      if (regionCoords && externalChunks) {
+        const cx = regionCoords[0] * 32 + (i & 31);
+        const cz = regionCoords[1] * 32 + (i >> 5);
+        compressedSlice = externalChunks.get(`c.${cx}.${cz}.mcc`) ?? null;
+      }
+      if (!compressedSlice) continue;
+    } else {
+      if (length <= 1 || byteStart + 4 + length > bytes.byteLength) continue;
+      compressedSlice = bytes.subarray(byteStart + 5, byteStart + 4 + length);
+    }
 
     let decompressed: Uint8Array | null = null;
     try {
@@ -114,6 +134,29 @@ export function scanMcaBytes(
     const level = asCompound(root.Level) ?? root;
 
     if (group === 'region') {
+      // Chunk-level mod attachments / capabilities (NeoForge, Forge, Cardinal Components, Fabric)
+      for (const attKey of [
+        'neoforge:attachments',
+        'ForgeCaps',
+        'cardinal_components',
+        'fabric:attachments',
+      ]) {
+        const att = asCompound(level[attKey]);
+        if (att) {
+          walkNbtStrings(att, (text) => {
+            onHit({ resourceId: text, source: 'block_entity_component', location: `${attKey} (${fileName})` });
+          });
+        }
+        if (level !== root) {
+          const rootAtt = asCompound(root[attKey]);
+          if (rootAtt) {
+            walkNbtStrings(rootAtt, (text) => {
+              onHit({ resourceId: text, source: 'block_entity_component', location: `${attKey} (${fileName})` });
+            });
+          }
+        }
+      }
+
       const sections = asList(level.sections) ?? asList(level.Sections) ?? [];
       for (const secRaw of sections) {
         const sec = asCompound(secRaw);

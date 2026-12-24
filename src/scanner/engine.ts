@@ -370,7 +370,7 @@ export async function runTwoStageSaveScan(
     if (/^advancements\/[^/]+\.json$/i.test(p)) return true;
     if (/^stats\/[^/]+\.json$/i.test(p)) return true;
     if (/^playerdata\/(?!.*_old\.dat$)[^/]+\.dat$/i.test(p)) return true;
-    if (/^data\/(?!map_\d+\.dat$).+\.dat$/i.test(p)) return true;
+    if (/(?:^|\/)data\/(?!map_\d+\.dat$).+\.dat$/i.test(p) && !/(?:^|\/)datapacks\//i.test(p)) return true;
     if (/^datapacks\/[^/]+\.zip$/i.test(p)) return true;
     return false;
   });
@@ -389,7 +389,7 @@ export async function runTwoStageSaveScan(
       } else if (/^playerdata\//i.test(entry.path)) {
         const nbt = parseNbtBytes(bytes, { skipNumericArrays: true });
         walkNbtStrings(nbt, (s) => collector.addResourceString(s, 'playerdata', entry.path));
-      } else if (/^data\//i.test(entry.path)) {
+      } else if (/^data\//i.test(entry.path) || (/(?:^|\/)data\//i.test(entry.path) && !/(?:^|\/)datapacks\//i.test(entry.path))) {
         const nbt = parseNbtBytes(bytes, { skipNumericArrays: true });
         walkNbtStrings(nbt, (s) => collector.addResourceString(s, 'global_data_dat', entry.path));
       } else if (/^datapacks\/.*\.zip$/i.test(entry.path)) {
@@ -409,6 +409,20 @@ export async function runTwoStageSaveScan(
   const mcaEntries = entries.filter((e) => {
     return /(^|\/)(region|entities|poi)\/r\.-?\d+\.-?\d+\.mca$/i.test(e.path);
   });
+  const mccByDir = new Map<string, Map<string, SaveFileEntry>>();
+  for (const e of entries) {
+    if (/(^|\/)(region|entities|poi)\/c\.-?\d+\.-?\d+\.mcc$/i.test(e.path)) {
+      const idx = e.path.lastIndexOf('/');
+      const dir = idx >= 0 ? e.path.slice(0, idx).toLowerCase() : '';
+      const fname = idx >= 0 ? e.path.slice(idx + 1).toLowerCase() : e.path.toLowerCase();
+      let bucket = mccByDir.get(dir);
+      if (!bucket) {
+        bucket = new Map();
+        mccByDir.set(dir, bucket);
+      }
+      bucket.set(fname, e);
+    }
+  }
 
   const stage1Metadata: ScanMetadata = {
     levelName,
@@ -459,12 +473,28 @@ export async function runTwoStageSaveScan(
 
     try {
       const bytes = await entry.readBytes();
+      const dirKey = entry.path.includes('/')
+        ? entry.path.slice(0, entry.path.lastIndexOf('/')).toLowerCase()
+        : '';
+      const dirMccs = mccByDir.get(dirKey);
+      let externalChunks: Map<string, Uint8Array> | undefined;
+      if (dirMccs && dirMccs.size > 0) {
+        externalChunks = new Map();
+        for (const [mccName, mccEntry] of dirMccs.entries()) {
+          try {
+            externalChunks.set(mccName, await mccEntry.readBytes());
+          } catch {
+            continue;
+          }
+        }
+      }
       const stats = scanMcaBytes(
         bytes,
         fileName,
         group,
         (hit) => collector.addResourceString(hit.resourceId, hit.source, hit.location),
-        () => Boolean(callbacks.signal?.aborted)
+        () => Boolean(callbacks.signal?.aborted),
+        externalChunks
       );
       totalChunksScanned += stats.chunksScanned;
       totalBlockEntitiesScanned += stats.blockEntitiesScanned;
