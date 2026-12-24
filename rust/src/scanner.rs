@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Cursor as IoCursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_EVIDENCE_PER_MOD: usize = 12;
 const MAX_SAMPLES_PER_RECORD: usize = 6;
@@ -141,13 +141,25 @@ fn is_valid_ns(ns: &str) -> bool {
     if ns.len() < 2 || ns.len() > 64 || is_ignored_ns(ns) {
         return false;
     }
+    if ns.starts_with("has_") {
+        return false;
+    }
+    if ns.contains('.')
+        && (ns.starts_with("minecraft.")
+            || ns.starts_with("java.")
+            || ns.starts_with("org.")
+            || ns.starts_with("com.")
+            || ns.starts_with("net."))
+    {
+        return false;
+    }
     let bytes = ns.as_bytes();
     if !bytes[0].is_ascii_lowercase() {
         return false;
     }
     bytes
         .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'_' | b'-' | b'.'))
 }
 
 fn is_client_only_mod(id: &str) -> bool {
@@ -445,6 +457,64 @@ impl FileCollector {
     fn add_text(&mut self, text: &str, source: &'static str) {
         if let Some((ns, rest)) = parse_namespaced(text) {
             self.add_parsed(ns, rest, source);
+        } else if text.contains(':') && text.len() <= 32_768 {
+            self.add_embedded(text, source);
+        }
+    }
+
+    /// Scans embedded JSON / SNBT / command strings (e.g. `give @p modid:sword` or `{"id":"modid:foo"}`).
+    fn add_embedded(&mut self, text: &str, source: &'static str) {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b':' && i >= 2 && i + 1 < bytes.len() {
+                // Skip URL schemes like http://, https://, file://
+                if bytes[i + 1] == b'/' && i + 2 < bytes.len() && bytes[i + 2] == b'/' {
+                    i += 3;
+                    continue;
+                }
+                let mut start = i;
+                while start > 0 {
+                    let b = bytes[start - 1];
+                    if b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'_' | b'-' | b'.')
+                    {
+                        start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut end = i + 1;
+                while end < bytes.len() {
+                    let b = bytes[end];
+                    if b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'_' | b'-' | b'/' | b'.')
+                    {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if start < i && end > i + 1 {
+                    let ns_len = i - start;
+                    let rest_len = end - (i + 1);
+                    if (2..=64).contains(&ns_len) && rest_len <= 128 {
+                        if let (Ok(ns), Ok(rest)) = (
+                            std::str::from_utf8(&bytes[start..i]),
+                            std::str::from_utf8(&bytes[i + 1..end]),
+                        ) {
+                            if is_valid_ns(ns) {
+                                self.add_parsed(ns.to_string(), rest, source);
+                            }
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+            i += 1;
         }
     }
 }
@@ -702,6 +772,28 @@ fn parse_level_dat(bytes: &[u8], collector: &mut Collector, meta: &mut ScanMetad
                 }
             }
         }
+        // Older Forge 1.13-1.19 saves record every registered block/item/entity/biome/fluid in fml.Registries.
+        if let Some(registries) = fml.get("Registries").and_then(Tag::as_compound) {
+            for reg_val in registries.values() {
+                for list_key in ["ids", "aliases"] {
+                    if let Some(entries) = reg_val.get(list_key).and_then(Tag::as_list) {
+                        for entry in entries {
+                            if let Some(k) = entry.get("K").and_then(Tag::as_str) {
+                                if let Some((ns, rest)) = parse_namespaced(k) {
+                                    let sample = format_sample(&ns, rest);
+                                    collector.add(
+                                        ns,
+                                        "level.dat registries",
+                                        "level.dat (fml.Registries)",
+                                        sample,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -730,6 +822,109 @@ fn scan_json_keys(text: &str, source: &'static str, location: &str, out: &mut Co
     out.merge_file(fc, location);
 }
 
+/// Minimal zero-dependency decoder for Minecraft 1.20.5+ LZ4BlockInputStream (compression type 4).
+fn decode_lz4_block_stream(data: &[u8], out: &mut Vec<u8>) -> bool {
+    const MAGIC: &[u8; 8] = b"LZ4Block";
+    let mut pos = 0;
+    while pos < data.len() {
+        if pos + 21 > data.len() || &data[pos..pos + 8] != MAGIC {
+            return false;
+        }
+        let token = data[pos + 8];
+        let method = token & 0xf0;
+        let comp_len = u32::from_le_bytes([
+            data[pos + 9],
+            data[pos + 10],
+            data[pos + 11],
+            data[pos + 12],
+        ]) as usize;
+        let decomp_len = u32::from_le_bytes([
+            data[pos + 13],
+            data[pos + 14],
+            data[pos + 15],
+            data[pos + 16],
+        ]) as usize;
+        pos += 21; // skip magic(8) + token(1) + comp_len(4) + decomp_len(4) + checksum(4)
+        if comp_len == 0 && decomp_len == 0 {
+            return true; // end-of-stream block
+        }
+        if pos + comp_len > data.len() || decomp_len > 32 * 1024 * 1024 {
+            return false;
+        }
+        let src = &data[pos..pos + comp_len];
+        pos += comp_len;
+        if method == 0x10 {
+            if src.len() != decomp_len {
+                return false;
+            }
+            out.extend_from_slice(src);
+        } else if method == 0x20 {
+            let block_start = out.len();
+            let mut sp = 0;
+            while sp < src.len() {
+                let b = src[sp];
+                sp += 1;
+                let mut lit_len = (b >> 4) as usize;
+                if lit_len == 15 {
+                    loop {
+                        if sp >= src.len() {
+                            return false;
+                        }
+                        let add = src[sp] as usize;
+                        sp += 1;
+                        lit_len += add;
+                        if add != 255 {
+                            break;
+                        }
+                    }
+                }
+                if sp + lit_len > src.len() {
+                    return false;
+                }
+                out.extend_from_slice(&src[sp..sp + lit_len]);
+                sp += lit_len;
+                if sp >= src.len() {
+                    break;
+                }
+                if sp + 2 > src.len() {
+                    return false;
+                }
+                let offset = u16::from_le_bytes([src[sp], src[sp + 1]]) as usize;
+                sp += 2;
+                if offset == 0 || offset > out.len() - block_start {
+                    return false;
+                }
+                let mut match_len = (b & 0x0f) as usize;
+                if match_len == 15 {
+                    loop {
+                        if sp >= src.len() {
+                            return false;
+                        }
+                        let add = src[sp] as usize;
+                        sp += 1;
+                        match_len += add;
+                        if add != 255 {
+                            break;
+                        }
+                    }
+                }
+                match_len += 4;
+                for _ in 0..match_len {
+                    let idx = out.len() - offset;
+                    let byte = out[idx];
+                    out.push(byte);
+                }
+            }
+            if out.len() - block_start != decomp_len {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    !out.is_empty()
+}
+
 fn decode_chunk_payload(comp_type: u8, data: &[u8], out: &mut Vec<u8>) -> bool {
     out.clear();
     match comp_type {
@@ -739,6 +934,7 @@ fn decode_chunk_payload(comp_type: u8, data: &[u8], out: &mut Vec<u8>) -> bool {
             out.extend_from_slice(data);
             true
         }
+        4 => decode_lz4_block_stream(data, out),
         _ => false,
     }
 }
@@ -1216,6 +1412,39 @@ pub fn scan_path(
             }
         } else if let Some(mod_id) = extract_config_mod_id(&low, &fname.to_ascii_lowercase()) {
             collector.add(mod_id.clone(), "serverconfig/", &rel, mod_id);
+        } else if known_sibling_mod_id(&low).is_some() {
+            let fname_low = fname.to_ascii_lowercase();
+            if fname_low.ends_with(".nbt") {
+                if let Ok(bytes) = fs::read(fp) {
+                    let mut raw = Vec::new();
+                    let nbt_bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+                        GzDecoder::new(&bytes[..])
+                            .read_to_end(&mut raw)
+                            .ok()
+                            .map(|_| raw.as_slice())
+                    } else {
+                        Some(bytes.as_slice())
+                    };
+                    if let Some(nb) = nbt_bytes {
+                        if let Some(tag) = parse_nbt_strings(nb) {
+                            collect_nbt_hits(&tag, "mod folder NBT", &rel, &mut collector);
+                        }
+                    }
+                }
+            } else if matches!(
+                Path::new(&fname_low).extension().and_then(|e| e.to_str()),
+                Some("snbt" | "json" | "toml" | "lua")
+            ) {
+                if let Ok(meta_f) = fs::metadata(fp) {
+                    if meta_f.len() <= 4 * 1024 * 1024 {
+                        if let Ok(text) = fs::read_to_string(fp) {
+                            let mut fc = FileCollector::default();
+                            fc.add_embedded(&text, "mod folder data");
+                            collector.merge_file(fc, &rel);
+                        }
+                    }
+                }
+            }
         }
     }
     drop(files);
@@ -1527,6 +1756,33 @@ fn scan_zip(
             }
         } else if let Some(mod_id) = extract_config_mod_id(&low, &fname_low) {
             collector.add(mod_id.clone(), "serverconfig/", rel, mod_id);
+        } else if known_sibling_mod_id(&low).is_some() {
+            if fname_low.ends_with(".nbt") {
+                let mut raw = Vec::new();
+                let nbt_bytes = if buf.starts_with(&[0x1f, 0x8b]) {
+                    GzDecoder::new(buf.as_slice())
+                        .read_to_end(&mut raw)
+                        .ok()
+                        .map(|_| raw.as_slice())
+                } else {
+                    Some(buf.as_slice())
+                };
+                if let Some(nb) = nbt_bytes {
+                    if let Some(tag) = parse_nbt_strings(nb) {
+                        collect_nbt_hits(&tag, "mod folder NBT", rel, &mut collector);
+                    }
+                }
+            } else if buf.len() <= 4 * 1024 * 1024
+                && matches!(
+                    Path::new(&fname_low).extension().and_then(|e| e.to_str()),
+                    Some("snbt" | "json" | "toml" | "lua")
+                )
+            {
+                let text = String::from_utf8_lossy(&buf);
+                let mut fc = FileCollector::default();
+                fc.add_embedded(&text, "mod folder data");
+                collector.merge_file(fc, rel);
+            }
         }
     }
 

@@ -687,6 +687,7 @@ fn apply_sharp_dark_theme(ctx: &Context) {
     visuals.widgets.active.rounding = Rounding::ZERO;
     visuals.selection.bg_fill = C_WHITE;
     visuals.selection.stroke = stroke1(C_BLACK);
+    visuals.text_cursor.stroke = Stroke::new(1.0_f32, C_WHITE);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
@@ -2711,9 +2712,11 @@ impl IndexaApp {
             &search_font,
         );
         ui.allocate_new_ui(UiBuilder::new().max_rect(te_rect), |ui| {
+            ui.spacing_mut().interact_size.y = 0.0_f32;
             let mut te_out = TextEdit::singleline(&mut self.search)
                 .id(search_id)
                 .frame(false)
+                .margin(Margin::ZERO)
                 .font(search_font.clone())
                 .text_color(C_WHITE)
                 .hint_text(
@@ -4924,7 +4927,7 @@ impl IndexaApp {
                         ui.set_width(modal_w);
                         ui.spacing_mut().item_spacing.y = 0.0_f32;
                         let (hr, _) =
-                            ui.allocate_exact_size(Vec2::new(modal_w, 44.0_f32), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(modal_w, 48.0_f32), Sense::hover());
                         ui.painter().line_segment(
                             [Pos2::new(hr.left(), hr.bottom()), Pos2::new(hr.right(), hr.bottom())],
                             stroke1(C_N800),
@@ -4955,48 +4958,106 @@ impl IndexaApp {
                         }
 
                         Frame::none().inner_margin(Margin::same(16.0_f32)).show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 10.0_f32;
+                            ui.spacing_mut().item_spacing.y = 0.0_f32;
                             ui.label(
                                 RichText::new("CurseForge Proxy URL (optional)")
                                     .font(sans_font(12.0_f32))
                                     .color(C_N300),
                             );
-                            let (ir, _) = ui.allocate_exact_size(
+                            ui.add_space(6.0_f32);
+                            let proxy_input_id = Id::new("proxy_url_input");
+                            let (ir, ir_resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), 32.0_f32),
                                 Sense::hover(),
                             );
                             let ir = snap_rect(ir);
+                            if ir_resp.hovered() {
+                                ctx.set_cursor_icon(CursorIcon::Text);
+                            }
                             ui.painter().rect_filled(ir, Rounding::ZERO, C_BLACK);
-                            stroke_inside(ui.painter(), ir, C_N800);
                             let pf = mono_font(11.0_f32);
                             let pr = centered_singleline_rect(ui, ir, 10.0_f32, 10.0_f32, &pf);
-                            ui.allocate_new_ui(
+                            let te_out = ui.allocate_new_ui(
                                 UiBuilder::new().max_rect(pr),
                                 |ui| {
-                                    ui.add(
-                                        TextEdit::singleline(&mut self.proxy_draft)
-                                            .frame(false)
-                                            .font(pf.clone())
-                                            .text_color(C_WHITE)
-                                            .hint_text(
-                                                RichText::new("https://your-proxy.example.com/v1")
-                                                    .font(pf)
-                                                    .color(C_N600),
-                                            )
-                                            .desired_width(f32::INFINITY),
-                                    );
+                                    ui.spacing_mut().interact_size.y = 0.0_f32;
+                                    // Hide egui's row-height-bound caret so we can paint an independently centered 1px white caret.
+                                    ui.visuals_mut().text_cursor.stroke = Stroke::NONE;
+                                    TextEdit::singleline(&mut self.proxy_draft)
+                                        .id(proxy_input_id)
+                                        .frame(false)
+                                        .margin(Margin::ZERO)
+                                        .font(pf.clone())
+                                        .text_color(C_WHITE)
+                                        .hint_text(
+                                            RichText::new("https://your-proxy.example.com/v1")
+                                                .font(pf)
+                                                .color(C_N600),
+                                        )
+                                        .desired_width(f32::INFINITY)
+                                        .show(ui)
                                 },
+                            ).inner;
+                            let te_resp = &te_out.response;
+                            if ir_resp.hovered()
+                                && !te_resp.hovered()
+                                && ctx.input(|i| i.pointer.primary_pressed())
+                            {
+                                ctx.memory_mut(|m| m.request_focus(proxy_input_id));
+                            }
+                            let focused =
+                                te_resp.has_focus() || ctx.memory(|m| m.has_focus(proxy_input_id));
+                            if focused {
+                                if let Some(range) = te_out.cursor_range {
+                                    let blink = (ctx.input(|i| i.time) / 0.53_f64).floor() as i64;
+                                    if blink % 2 == 0 {
+                                        let cursor_rect =
+                                            te_out.galley.pos_from_cursor(&range.primary);
+                                        let cx = snap(
+                                            (te_out.galley_pos.x + cursor_rect.min.x)
+                                                .clamp(pr.left(), pr.right()),
+                                        );
+                                        let cy_mid = ir.center().y;
+                                        let caret_half = 7.0_f32;
+                                        ui.painter().line_segment(
+                                            [
+                                                Pos2::new(cx, snap(cy_mid - caret_half)),
+                                                Pos2::new(cx, snap(cy_mid + caret_half)),
+                                            ],
+                                            Stroke::new(1.0_f32, C_WHITE),
+                                        );
+                                    }
+                                    ctx.request_repaint_after(std::time::Duration::from_millis(530));
+                                }
+                                stroke_inside(ui.painter(), ir, C_N500);
+                                stroke_inside(ui.painter(), ir.expand(2.0_f32), C_WHITE);
+                            } else if ir_resp.hovered() {
+                                stroke_inside(ui.painter(), ir, C_N600);
+                            } else {
+                                stroke_inside(ui.painter(), ir, C_N800);
+                            }
+                            ui.add_space(13.0_f32);
+                            let mut helper_job = LayoutJob::default();
+                            helper_job.wrap.max_width = ui.available_width();
+                            let mut helper_norm = TextFormat::simple(sans_font(11.0_f32), C_N500);
+                            helper_norm.line_height = Some(17.875_f32);
+                            let mut helper_code = TextFormat::simple(mono_font(11.0_f32), C_N300);
+                            helper_code.line_height = Some(17.875_f32);
+                            helper_job.append(
+                                "Modrinth resolves directly without credentials. Leave blank to skip CurseForge safely, or supply a proxy exposing ",
+                                0.0_f32,
+                                helper_norm.clone(),
                             );
-                            ui.label(
-                                RichText::new("Modrinth resolves directly without credentials. Leave blank to skip CurseForge safely, or supply a proxy exposing /mods/search.")
-                                    .font(sans_font(11.0_f32))
-                                    .color(C_N500),
-                            );
+                            helper_job.append("/mods/search", 0.0_f32, helper_code);
+                            helper_job.append(".", 0.0_f32, helper_norm);
+                            ui.label(helper_job);
+                            ui.add_space(16.0_f32);
                             let (dl, _) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), 1.0_f32),
                                 Sense::hover(),
                             );
                             ui.painter().rect_filled(dl, Rounding::ZERO, C_N900);
+                            ui.add_space(8.0_f32);
 
                             ui.horizontal(|ui| {
                                 if sharp_button(
@@ -5055,10 +5116,11 @@ impl IndexaApp {
                                 });
                             });
                             if let Some(ref cn) = self.cache_notice {
+                                ui.add_space(16.0_f32);
                                 ui.label(
                                     RichText::new(cn.as_str())
                                         .font(mono_font(11.0_f32))
-                                        .color(C_N400),
+                                        .color(C_N500),
                                 );
                             }
                         });
