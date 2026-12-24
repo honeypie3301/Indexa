@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Preserve CRLF line endings for Windows batch files and exclude from GitHub language bar
+*.bat text eol=crlf linguist-detectable=false
