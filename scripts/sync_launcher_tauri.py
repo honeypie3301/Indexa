@@ -229,6 +229,7 @@ def collect_text_files() -> list[str]:
         "public/favicon.svg",
         "rust/src/nbt.rs",
         "rust/src/scanner.rs",
+        "rust/src/sims3_scanner.rs",
         "src-tauri/Cargo.toml",
         "src-tauri/build.rs",
         "src-tauri/tauri.conf.json",

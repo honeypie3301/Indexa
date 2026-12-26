@@ -4,6 +4,8 @@
 mod nbt;
 #[path = "../../rust/src/scanner.rs"]
 mod scanner;
+#[path = "../../rust/src/sims3_scanner.rs"]
+mod sims3_scanner;
 
 use serde::Serialize;
 use std::path::PathBuf;
@@ -125,6 +127,7 @@ fn map_source(raw: &str) -> &'static str {
         "chunk attachments" => "block_entity_component",
         "entities/" => "entity_data",
         "poi/" => "poi_data",
+        "script mod" | "script assembly" | "DBPF resource" | "package ref" | "world file" | "CC object" | "CC CAS part" | "CC outfit" | "CC texture" | "installed CC/mod" => "global_data_dat",
         _ => "global_data_dat",
     }
 }
@@ -146,7 +149,7 @@ fn to_js_result(res: scanner::ScanResult) -> JsScanResult {
         Some(m.folder_name)
     };
     let loader = match m.loader.as_str() {
-        "neoforge" | "forge" | "fabric" | "quilt" | "vanilla" => m.loader,
+        "neoforge" | "forge" | "fabric" | "quilt" | "vanilla" | "sims3" => m.loader,
         _ => "unknown".to_string(),
     };
     JsScanResult {
@@ -251,6 +254,65 @@ async fn discover_native_saves() -> Result<Vec<JsDetectedSave>, String> {
     let saves = tauri::async_runtime::spawn_blocking(|| scanner::discover_launcher_saves(&[]))
         .await
         .map_err(|e| format!("Discovery failed: {e}"))?;
+    Ok(saves
+        .into_iter()
+        .map(|s| JsDetectedSave {
+            path: s.path.to_string_lossy().into_owned(),
+            level_name: s.level_name,
+            folder_name: s.folder_name,
+            mc_version: s.mc_version,
+            launcher: s.launcher,
+            modified_secs: s.modified_secs,
+        })
+        .collect())
+}
+
+fn run_sims3_scan(window: tauri::Window, path: PathBuf) -> Result<JsScanResult, String> {
+    let res = sims3_scanner::scan_sims3_path(&path, &|p| {
+        let _ = window.emit(
+            "scan-progress",
+            JsScanProgress {
+                stage: p.stage,
+                message: p.message,
+                files_done: p.files_done,
+                files_total: p.files_total,
+                chunks_scanned: p.chunks_scanned,
+                block_entities_scanned: 0,
+                elapsed_ms: p.elapsed_ms as u64,
+            },
+        );
+    });
+    trim_process_memory();
+    res.map(to_js_result)
+}
+
+#[tauri::command]
+async fn pick_and_scan_sims3_save(window: tauri::Window) -> Result<Option<JsScanResult>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .map_err(|e| format!("Dialog error: {e}"))?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || run_sims3_scan(window, path))
+        .await
+        .map_err(|e| format!("Sims 3 scan task failed: {e}"))??;
+    Ok(Some(result))
+}
+
+#[tauri::command]
+async fn scan_sims3_path_cmd(window: tauri::Window, path: String) -> Result<JsScanResult, String> {
+    let pb = PathBuf::from(path);
+    tauri::async_runtime::spawn_blocking(move || run_sims3_scan(window, pb))
+        .await
+        .map_err(|e| format!("Sims 3 scan task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn discover_sims3_saves_cmd() -> Result<Vec<JsDetectedSave>, String> {
+    let saves = tauri::async_runtime::spawn_blocking(sims3_scanner::discover_sims3_saves)
+        .await
+        .map_err(|e| format!("Sims 3 discovery failed: {e}"))?;
     Ok(saves
         .into_iter()
         .map(|s| JsDetectedSave {
@@ -383,6 +445,9 @@ fn main() {
             pick_and_scan_zip,
             scan_native_path,
             discover_native_saves,
+            pick_and_scan_sims3_save,
+            scan_sims3_path_cmd,
+            discover_sims3_saves_cmd,
             trim_memory,
             curseforge_search,
             open_external_url,

@@ -2935,6 +2935,1131 @@ pub fn discover_launcher_saves(custom_roots: &[PathBuf]) -> Vec<DetectedSave> {
     out
 }
 ###__INDEXA_FILE_END:rust/src/scanner.rs
+###__INDEXA_FILE_BEGIN:rust/src/sims3_scanner.rs
+use crate::scanner::{DetectedMod, DetectedSave, EvidenceRecord, ModBucket, ScanMetadata, ScanProgress, ScanResult};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
+
+const MAX_SAMPLES: usize = 6;
+const MAX_EVIDENCE_PER_MOD: usize = 12;
+
+/// Decompress EA RefPack (QFS, header 0x10FB) bytes used inside Sims 3 DBPF v2.0 entries.
+fn decompress_refpack(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 5 {
+        return None;
+    }
+    let flags = data[0];
+    if data[1] != 0xFB {
+        return None;
+    }
+    let mut pos = 2;
+    let size_bytes = if (flags & 0x80) != 0 { 4 } else { 3 };
+    if (flags & 0x01) != 0 {
+        // Optional compressed size header precedes uncompressed size
+        pos += size_bytes;
+    }
+    if pos + size_bytes > data.len() {
+        return None;
+    }
+    let mut out_len = 0usize;
+    for _ in 0..size_bytes {
+        out_len = (out_len << 8) | data[pos] as usize;
+        pos += 1;
+    }
+    if out_len > 64 * 1024 * 1024 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(out_len.min(4 * 1024 * 1024));
+    while pos < data.len() {
+        let b0 = data[pos];
+        pos += 1;
+        let (num_plain, num_copy, copy_offset) = if (b0 & 0x80) == 0 {
+            if pos >= data.len() {
+                break;
+            }
+            let b1 = data[pos];
+            pos += 1;
+            let plain = (b0 & 0x03) as usize;
+            let copy = (((b0 & 0x1C) >> 2) + 3) as usize;
+            let off = (((b0 & 0x60) as usize) << 3) + b1 as usize + 1;
+            (plain, copy, off)
+        } else if (b0 & 0x40) == 0 {
+            if pos + 1 >= data.len() {
+                break;
+            }
+            let b1 = data[pos];
+            let b2 = data[pos + 1];
+            pos += 2;
+            let plain = ((b1 >> 6) & 0x03) as usize;
+            let copy = ((b0 & 0x3F) + 4) as usize;
+            let off = (((b1 & 0x3F) as usize) << 8) + b2 as usize + 1;
+            (plain, copy, off)
+        } else if (b0 & 0x20) == 0 {
+            if pos + 2 >= data.len() {
+                break;
+            }
+            let b1 = data[pos];
+            let b2 = data[pos + 1];
+            let b3 = data[pos + 2];
+            pos += 3;
+            let plain = (b0 & 0x03) as usize;
+            let copy = (((b0 & 0x0C) as usize) << 6) + b3 as usize + 5;
+            let off = (((b0 & 0x10) as usize) << 12) + ((b1 as usize) << 8) + b2 as usize + 1;
+            (plain, copy, off)
+        } else if b0 <= 0xFB {
+            let plain = (((b0 & 0x1F) + 1) << 2) as usize;
+            (plain, 0, 0)
+        } else {
+            let plain = (b0 & 0x03) as usize;
+            if pos + plain <= data.len() {
+                out.extend_from_slice(&data[pos..pos + plain]);
+            }
+            break;
+        };
+
+        if num_plain > 0 {
+            if pos + num_plain > data.len() {
+                break;
+            }
+            out.extend_from_slice(&data[pos..pos + num_plain]);
+            pos += num_plain;
+        }
+        if num_copy > 0 {
+            if copy_offset == 0 || copy_offset > out.len() {
+                break;
+            }
+            for _ in 0..num_copy {
+                let idx = out.len() - copy_offset;
+                let byte = out[idx];
+                out.push(byte);
+            }
+        }
+        if out.len() >= out_len {
+            break;
+        }
+    }
+    Some(out)
+}
+
+#[derive(Default)]
+struct Sims3Collector {
+    total_hits: HashMap<String, usize>,
+    evidence: HashMap<String, Vec<EvidenceRecord>>,
+}
+
+impl Sims3Collector {
+    fn add(&mut self, mod_id: String, source: &'static str, location: &str, sample: String) {
+        *self.total_hits.entry(mod_id.clone()).or_insert(0) += 1;
+        let list = self.evidence.entry(mod_id).or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|e| e.source == source && e.location == location)
+        {
+            existing.hit_count += 1;
+            if existing.samples.len() < MAX_SAMPLES && !existing.samples.contains(&sample) {
+                existing.samples.push(sample);
+            }
+        } else {
+            list.push(EvidenceRecord {
+                source: source.to_string(),
+                location: location.to_string(),
+                hit_count: 1,
+                samples: vec![sample],
+            });
+            if list.len() > MAX_EVIDENCE_PER_MOD * 2 {
+                list.sort_by(|a, b| b.hit_count.cmp(&a.hit_count));
+                list.truncate(MAX_EVIDENCE_PER_MOD);
+            }
+        }
+    }
+}
+
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+}
+
+/// Extract NRaas script mods (e.g., `NRaas.StoryProgressionSpace.Managers.Main` -> `NRaas.StoryProgression`).
+fn extract_script_mod_hits(data: &[u8], location: &str, collector: &mut Sims3Collector) {
+    // 1. NRaas.* (very reliable signature for NRaas script mods)
+    let mut i = 0;
+    let len = data.len();
+    while i + 7 < len {
+        if &data[i..i + 6] == b"NRaas." {
+            let mut end = i + 6;
+            while end < len && is_ascii_ident_byte(data[end]) && end - i < 96 {
+                end += 1;
+            }
+            if end > i + 7 {
+                if let Ok(full) = std::str::from_utf8(&data[i..end]) {
+                    let after = &full[6..];
+                    let seg = after.split('.').next().unwrap_or(after);
+                    let clean_mod = seg.strip_suffix("Space").unwrap_or(seg);
+                    if clean_mod.len() >= 3
+                        && clean_mod.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !matches!(clean_mod, "Common" | "Core")
+                    {
+                        collector.add(
+                            format!("NRaas.{clean_mod}"),
+                            "script mod",
+                            location,
+                            full.to_string(),
+                        );
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+
+    // 2. Other recognizable third-party Sims 3 script mod namespaces
+    const KNOWN_PREFIXES: &[(&[u8], &str)] = &[
+        (b"LazyDuchess.", "LazyDuchess"),
+        (b"Simler90.", "Simler90"),
+        (b"CmarNYC.", "CmarNYC"),
+        (b"Battery.", "Battery"),
+        (b"Ani.", "Ani"),
+        (b"Arsil.", "Arsil"),
+        (b"IcarusAllsorts.", "IcarusAllsorts"),
+        (b"Consort.", "Consort"),
+        (b"SimsMX.", "SimsMX"),
+        (b"DouglasVeiga.", "DouglasVeiga"),
+        (b"Velocitygrass.", "Velocitygrass"),
+        (b"NonaMena.", "NonaMena"),
+        (b"Treeag.", "Treeag"),
+        (b"Shimrod.", "Shimrod"),
+        (b"Gamefreak130.", "Gamefreak130"),
+        (b"JunJayMdM.", "JunJayMdM"),
+        (b"Lyralei.", "Lyralei"),
+        (b"LizCandor.", "LizCandor"),
+        (b"OhRudi.", "OhRudi"),
+        (b"Olomaya.", "Olomaya"),
+        (b"TwoBftW.", "TwoBftW"),
+        (b"PuddingFace.", "PuddingFace"),
+        (b"Awesome.", "AwesomeMod"),
+        (b"Kuree.", "Kuree"),
+    ];
+    for &(prefix, label) in KNOWN_PREFIXES {
+        let mut p = 0;
+        let plen = prefix.len();
+        while p + plen + 2 < len {
+            if let Some(rel) = data[p..].windows(plen).position(|w| w == prefix) {
+                let start = p + rel;
+                let mut end = start + plen;
+                while end < len && is_ascii_ident_byte(data[end]) && end - start < 96 {
+                    end += 1;
+                }
+                if end > start + plen + 1 {
+                    if let Ok(full) = std::str::from_utf8(&data[start..end]) {
+                        let after = &full[plen..];
+                        let sub = after.split('.').next().unwrap_or("");
+                        let mod_id = if sub.len() >= 3 && label != "AwesomeMod" {
+                            let clean = sub.strip_suffix("Space").unwrap_or(sub);
+                            format!("{label}.{clean}")
+                        } else {
+                            label.to_string()
+                        };
+                        collector.add(mod_id, "script mod", location, full.to_string());
+                    }
+                }
+                p = end;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 3. Explicit .package filename mentions (if present)
+    let mut k = 0;
+    while k + 10 < len {
+        if data[k] == b'.'
+            && data.len() >= k + 8
+            && data[k + 1..k + 8].eq_ignore_ascii_case(b"package")
+        {
+            let mut start = k;
+            while start > 0 && k - start < 48 {
+                let b = data[start - 1];
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' ' | b'.') {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if k - start >= 3 {
+                if let Ok(name) = std::str::from_utf8(&data[start..k + 8]) {
+                    let trimmed = name.trim();
+                    if trimmed.len() >= 11 && !trimmed.eq_ignore_ascii_case("TravelDB.package") {
+                        let stem = trimmed
+                            .strip_suffix(".package")
+                            .or_else(|| trimmed.strip_suffix(".PACKAGE"))
+                            .unwrap_or(trimmed);
+                        collector.add(
+                            stem.to_string(),
+                            "package ref",
+                            location,
+                            trimmed.to_string(),
+                        );
+                    }
+                }
+            }
+            k += 8;
+            continue;
+        }
+        k += 1;
+    }
+}
+
+fn dbpf_resource_label(type_id: u32) -> Option<(&'static str, &'static str)> {
+    match type_id {
+        0x073FAA07 => Some(("S3SA Script Assemblies", "script assembly")),
+        0x319E4F1D => Some(("CC: OBJD Objects", "CC object")),
+        0x02DC343F => Some(("CC: OBJK Object Keys", "CC object")),
+        0x01661233 => Some(("CC: MODL 3D Models", "CC object")),
+        0x034AEECB => Some(("CC: CASP Parts", "CC CAS part")),
+        0x025ED6F4 => Some(("CC: SIMO Outfits", "CC outfit")),
+        0x0333406C => Some(("XML Tuning Resources", "DBPF resource")),
+        0x220557DA => Some(("STBL String Tables", "DBPF resource")),
+        0x0604ABDA => Some(("WORLD Data", "DBPF resource")),
+        0x00B2D882 => Some(("CC: DDS Textures", "CC texture")),
+        _ => None,
+    }
+}
+
+/// Extract readable custom object/CC asset names (e.g. `Sims3.Gameplay.Objects.<Custom>`, `afTop...`, `Creator_Obj`).
+fn extract_cc_object_names(data: &[u8], location: &str, collector: &mut Sims3Collector) {
+    let len = data.len();
+    // 1. Third-party object class names (Sims3.Gameplay.Objects.* excluding huge generic prefixes)
+    const OBJ_PREFIX: &[u8] = b"Sims3.Gameplay.Objects.";
+    let mut p = 0;
+    while p + OBJ_PREFIX.len() + 3 < len {
+        if let Some(rel) = data[p..].windows(OBJ_PREFIX.len()).position(|w| w == OBJ_PREFIX) {
+            let start = p + rel;
+            let mut end = start + OBJ_PREFIX.len();
+            while end < len && is_ascii_ident_byte(data[end]) && end - start < 96 {
+                end += 1;
+            }
+            if end > start + OBJ_PREFIX.len() + 2 {
+                if let Ok(full) = std::str::from_utf8(&data[start..end]) {
+                    let rest = &full[OBJ_PREFIX.len()..];
+                    let first_seg = rest.split('.').next().unwrap_or(rest);
+                    if first_seg.len() >= 3
+                        && !matches!(
+                            first_seg,
+                            "Beds"
+                                | "CookingObjects"
+                                | "Counters"
+                                | "Decorations"
+                                | "Door"
+                                | "Electronics"
+                                | "Environment"
+                                | "Fishing"
+                                | "FoodObjects"
+                                | "Gardening"
+                                | "HobbiesSkills"
+                                | "Lighting"
+                                | "Miscellaneous"
+                                | "Plumbing"
+                                | "Seating"
+                                | "ShelvesStorage"
+                                | "Spawners"
+                                | "Tables"
+                                | "Toys"
+                                | "Vehicles"
+                        )
+                    {
+                        collector.add(
+                            format!("Object: {first_seg}"),
+                            "CC object",
+                            location,
+                            full.to_string(),
+                        );
+                    }
+                }
+            }
+            p = end;
+        } else {
+            break;
+        }
+    }
+}
+
+fn infer_sims3_user_folder(save_or_root: &Path) -> Option<PathBuf> {
+    // Case 1: User selected `The Sims 3` folder directly (has `Saves/` or `Mods/` or `DCCache/`)
+    if save_or_root.join("Saves").is_dir()
+        || save_or_root.join("Mods").is_dir()
+        || save_or_root.join("DCCache").is_dir()
+    {
+        return Some(save_or_root.to_path_buf());
+    }
+    // Case 2: User selected `.../The Sims 3/Saves/<name>.sims3`
+    if let Some(parent) = save_or_root.parent() {
+        let pname = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if pname.eq_ignore_ascii_case("saves") {
+            if let Some(grand) = parent.parent() {
+                if grand.join("Mods").is_dir() || grand.join("DCCache").is_dir() {
+                    return Some(grand.to_path_buf());
+                }
+            }
+        }
+    }
+    // Case 3: Fallback to standard Documents\Electronic Arts\The Sims 3
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        for cand in [
+            home.join("Documents").join("Electronic Arts").join("The Sims 3"),
+            home.join("OneDrive")
+                .join("Documents")
+                .join("Electronic Arts")
+                .join("The Sims 3"),
+        ] {
+            if cand.join("Mods").is_dir() || cand.join("DCCache").is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn find_sims3_install_dir() -> Option<PathBuf> {
+    let candidates = [
+        r"C:\Program Files (x86)\Steam\steamapps\common\The Sims 3",
+        r"C:\Program Files (x86)\Electronic Arts\The Sims 3",
+        r"C:\Program Files\Electronic Arts\The Sims 3",
+        r"C:\Program Files (x86)\Origin Games\The Sims 3",
+        r"C:\Program Files\EA Games\The Sims 3",
+        r"C:\Games\The Sims 3",
+    ];
+    for c in candidates {
+        let p = PathBuf::from(c);
+        if p.join("GameData").is_dir() || p.join("EP01").is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Fast index-only DBPF TGI reader (does not decompress or read entry payloads).
+fn read_dbpf_index_tgis(path: &Path) -> Vec<(u32, u32, u32, u32)> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut hdr = [0u8; 96];
+    if file.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"DBPF" {
+        return Vec::new();
+    }
+    let idx_count = u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]) as usize;
+    let idx_pos = u32::from_le_bytes([hdr[64], hdr[65], hdr[66], hdr[67]]) as u64;
+    if idx_count == 0 || idx_count > 500_000 || idx_pos < 96 {
+        return Vec::new();
+    }
+    if file.seek(SeekFrom::Start(idx_pos)).is_err() {
+        return Vec::new();
+    }
+    let mut flags_buf = [0u8; 4];
+    if file.read_exact(&mut flags_buf).is_err() {
+        return Vec::new();
+    }
+    let flags = u32::from_le_bytes(flags_buf);
+    let mut read_u32 = |f: &mut File| -> Option<u32> {
+        let mut b = [0u8; 4];
+        f.read_exact(&mut b).ok()?;
+        Some(u32::from_le_bytes(b))
+    };
+    let const_type = if (flags & 1) != 0 { read_u32(&mut file) } else { None };
+    let const_group = if (flags & 2) != 0 { read_u32(&mut file) } else { None };
+    let const_inst_hi = if (flags & 4) != 0 { read_u32(&mut file) } else { None };
+
+    let mut out = Vec::with_capacity(idx_count.min(32_768));
+    for _ in 0..idx_count {
+        let Some(t) = const_type.or_else(|| read_u32(&mut file)) else { break };
+        let Some(g) = const_group.or_else(|| read_u32(&mut file)) else { break };
+        let Some(h) = const_inst_hi.or_else(|| read_u32(&mut file)) else { break };
+        let Some(l) = read_u32(&mut file) else { break };
+        // Skip offset, size, mem_size, comp_flag (16 bytes)
+        let mut skip = [0u8; 16];
+        if file.read_exact(&mut skip).is_err() {
+            break;
+        }
+        out.push((t, g, h, l));
+    }
+    out
+}
+
+fn collect_files_with_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            collect_files_with_ext(&p, exts, out);
+        } else if p.is_file() {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if exts.contains(&ext.as_str()) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn build_official_tgi_set(install_dir: &Path) -> HashSet<(u32, u32, u32, u32)> {
+    let mut official = HashSet::new();
+    let mut pkg_files = Vec::new();
+    let gd = install_dir.join("GameData").join("Shared").join("Packages");
+    if gd.is_dir() {
+        collect_files_with_ext(&gd, &["package"], &mut pkg_files);
+    }
+    if let Ok(entries) = fs::read_dir(install_dir) {
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().to_ascii_uppercase();
+            if (name.starts_with("EP") || name.starts_with("SP")) && ent.path().is_dir() {
+                let ep_gd = ent.path().join("GameData").join("Shared").join("Packages");
+                if ep_gd.is_dir() {
+                    collect_files_with_ext(&ep_gd, &["package"], &mut pkg_files);
+                }
+            }
+        }
+    }
+    for fp in pkg_files {
+        let fname = fp
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname.starts_with("fullbuild") || fname.starts_with("deltabuild") {
+            for tgi in read_dbpf_index_tgis(&fp) {
+                official.insert(tgi);
+            }
+        }
+    }
+    official
+}
+
+struct UserModIndex {
+    tgi_to_pkg: HashMap<(u32, u32, u32, u32), String>,
+    package_count: usize,
+    dbc_count: usize,
+    ebc_count: usize,
+    world_count: usize,
+}
+
+fn build_user_mod_index(user_dir: &Path) -> UserModIndex {
+    let mut tgi_to_pkg: HashMap<(u32, u32, u32, u32), String> = HashMap::new();
+    let mut pkg_files = Vec::new();
+    let mods_dir = user_dir.join("Mods").join("Packages");
+    if mods_dir.is_dir() {
+        collect_files_with_ext(&mods_dir, &["package"], &mut pkg_files);
+    }
+    let package_count = pkg_files.len();
+    for fp in pkg_files {
+        let label = fp
+            .strip_prefix(&mods_dir)
+            .unwrap_or(&fp)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for tgi in read_dbpf_index_tgis(&fp) {
+            tgi_to_pkg.entry(tgi).or_insert_with(|| label.clone());
+        }
+    }
+
+    let mut dcc_files = Vec::new();
+    let dcc_dir = user_dir.join("DCCache");
+    if dcc_dir.is_dir() {
+        collect_files_with_ext(&dcc_dir, &["dbc", "ebc"], &mut dcc_files);
+    }
+    let mut dbc_count = 0usize;
+    let mut ebc_count = 0usize;
+    for fp in dcc_files {
+        let ext = fp
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "dbc" {
+            dbc_count += 1;
+        } else if ext == "ebc" {
+            ebc_count += 1;
+        }
+        let fname = fp
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("DCCache")
+            .to_string();
+        let label = if ext == "ebc" {
+            format!("Store ({fname})")
+        } else {
+            format!("Sims3Pack CC ({fname})")
+        };
+        for tgi in read_dbpf_index_tgis(&fp) {
+            tgi_to_pkg.entry(tgi).or_insert_with(|| label.clone());
+        }
+    }
+
+    let mut world_files = Vec::new();
+    let worlds_dir = user_dir.join("InstalledWorlds");
+    if worlds_dir.is_dir() {
+        collect_files_with_ext(&worlds_dir, &["world"], &mut world_files);
+    }
+    let world_count = world_files.len();
+
+    UserModIndex {
+        tgi_to_pkg,
+        package_count,
+        dbc_count,
+        ebc_count,
+        world_count,
+    }
+}
+
+fn resolve_save_dir(path: &Path) -> Option<PathBuf> {
+    if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase().ends_with(".sims3"))
+        .unwrap_or(false)
+    {
+        return Some(path.to_path_buf());
+    }
+    // If user selected `The Sims 3` folder, pick the most recently modified `.sims3` save in `Saves/`.
+    let saves_dir = path.join("Saves");
+    if saves_dir.is_dir() {
+        let mut best: Option<(u64, PathBuf)> = None;
+        if let Ok(entries) = fs::read_dir(&saves_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if p.is_dir() && name.ends_with(".sims3") && !name.ends_with(".backup") {
+                    let mod_secs = fs::metadata(&p)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if best.as_ref().map(|(s, _)| mod_secs > *s).unwrap_or(true) {
+                        best = Some((mod_secs, p));
+                    }
+                }
+            }
+        }
+        return best.map(|(_, p)| p);
+    }
+    // Accept any folder containing an `.nhd` file
+    if let Ok(entries) = fs::read_dir(path) {
+        for ent in entries.flatten() {
+            if ent.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".nhd") {
+                return Some(path.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn scan_dbpf_file(
+    path: &Path,
+    location: &str,
+    official_tgis: &HashSet<(u32, u32, u32, u32)>,
+    user_index: &UserModIndex,
+    collector: &mut Sims3Collector,
+) -> usize {
+    let Ok(mut file) = File::open(path) else {
+        return 0;
+    };
+    let mut hdr = [0u8; 96];
+    if file.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"DBPF" {
+        return 0;
+    }
+    let idx_count = u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]) as usize;
+    let idx_pos = u32::from_le_bytes([hdr[64], hdr[65], hdr[66], hdr[67]]) as u64;
+    if idx_count == 0 || idx_count > 200_000 || idx_pos < 96 {
+        return 0;
+    }
+    if file.seek(SeekFrom::Start(idx_pos)).is_err() {
+        return 0;
+    }
+    let mut flags_buf = [0u8; 4];
+    if file.read_exact(&mut flags_buf).is_err() {
+        return 0;
+    }
+    let flags = u32::from_le_bytes(flags_buf);
+    let const_type = if (flags & 1) != 0 {
+        let mut b = [0u8; 4];
+        if file.read_exact(&mut b).is_err() {
+            return 0;
+        }
+        Some(u32::from_le_bytes(b))
+    } else {
+        None
+    };
+    let const_group = if (flags & 2) != 0 {
+        let mut b = [0u8; 4];
+        if file.read_exact(&mut b).is_err() {
+            return 0;
+        }
+        Some(u32::from_le_bytes(b))
+    } else {
+        None
+    };
+    let const_inst_hi = if (flags & 4) != 0 {
+        let mut b = [0u8; 4];
+        if file.read_exact(&mut b).is_err() {
+            return 0;
+        }
+        Some(u32::from_le_bytes(b))
+    } else {
+        None
+    };
+
+    struct Entry {
+        type_id: u32,
+        group: u32,
+        inst_hi: u32,
+        inst_lo: u32,
+        offset: u64,
+        comp_size: usize,
+        compressed: bool,
+    }
+
+    let mut entries = Vec::with_capacity(idx_count.min(16_384));
+    let mut non_dlc_counts: HashMap<u32, usize> = HashMap::new();
+    let mut non_dlc_samples: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut dword = [0u8; 4];
+    let has_official_db = !official_tgis.is_empty();
+
+    for _ in 0..idx_count {
+        let read_u32 = |f: &mut File, buf: &mut [u8; 4]| -> Option<u32> {
+            f.read_exact(buf).ok()?;
+            Some(u32::from_le_bytes(*buf))
+        };
+        let type_id = match const_type {
+            Some(t) => t,
+            None => match read_u32(&mut file, &mut dword) {
+                Some(v) => v,
+                None => break,
+            },
+        };
+        let group = match const_group {
+            Some(g) => g,
+            None => match read_u32(&mut file, &mut dword) {
+                Some(v) => v,
+                None => break,
+            },
+        };
+        let inst_hi = match const_inst_hi {
+            Some(h) => h,
+            None => match read_u32(&mut file, &mut dword) {
+                Some(v) => v,
+                None => break,
+            },
+        };
+        let inst_lo = match read_u32(&mut file, &mut dword) {
+            Some(v) => v,
+            None => break,
+        };
+        let offset = match read_u32(&mut file, &mut dword) {
+            Some(v) => v as u64,
+            None => break,
+        };
+        let size_raw = match read_u32(&mut file, &mut dword) {
+            Some(v) => v,
+            None => break,
+        };
+        let _mem_size = match read_u32(&mut file, &mut dword) {
+            Some(v) => v,
+            None => break,
+        };
+        let comp_flag = match read_u32(&mut file, &mut dword) {
+            Some(v) => v,
+            None => break,
+        };
+        let comp_size = (size_raw & 0x7FFF_FFFF) as usize;
+        let compressed = (comp_flag & 0xFFFF) == 0xFFFF;
+        let tgi = (type_id, group, inst_hi, inst_lo);
+
+        // If matched to an installed user .package / .dbc / .ebc, attribute directly to that exact file!
+        if let Some(pkg_label) = user_index.tgi_to_pkg.get(&tgi) {
+            collector.add(
+                pkg_label.clone(),
+                "installed CC/mod",
+                location,
+                format!("0x{type_id:08X}:0x{group:08X}:0x{inst_hi:08X}{inst_lo:08X}"),
+            );
+        } else if !has_official_db || !official_tgis.contains(&tgi) {
+            // Only count as non-DLC CC if it is not in Base Game / EP / SP FullBuild packages.
+            if dbpf_resource_label(type_id).is_some() {
+                *non_dlc_counts.entry(type_id).or_insert(0) += 1;
+                let s = non_dlc_samples.entry(type_id).or_default();
+                if s.len() < MAX_SAMPLES {
+                    s.push(format!("0x{type_id:08X}:0x{group:08X}:0x{inst_hi:08X}{inst_lo:08X}"));
+                }
+            }
+        }
+
+        if comp_size > 0 && comp_size <= 16 * 1024 * 1024 {
+            // Focus payload scanning on resource types that commonly contain mod/CC/script references
+            if matches!(
+                type_id,
+                0x073FAA07 | 0x0333406C | 0x319E4F1D | 0x02DC343F | 0x01661233 | 0x034AEECB | 0x025ED6F4 | 0x220557DA | 0x0604ABDA | 0x00000000 | 0x00000001
+            ) || compressed
+            {
+                entries.push(Entry {
+                    type_id,
+                    group,
+                    inst_hi,
+                    inst_lo,
+                    offset,
+                    comp_size,
+                    compressed,
+                });
+            }
+        }
+    }
+
+    // Record DBPF summary counts & sample TGI keys for non-DLC CC resource types
+    for (tid, count) in non_dlc_counts {
+        if let Some((bucket_name, source_lbl)) = dbpf_resource_label(tid) {
+            let label = if has_official_db {
+                bucket_name.to_string()
+            } else {
+                format!("{bucket_name} (unverified DLC)")
+            };
+            let samples = non_dlc_samples.remove(&tid).unwrap_or_default();
+            let sample = samples
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("{count} entries (0x{tid:08X})"));
+            collector.add(label.clone(), source_lbl, location, sample);
+            for extra in samples.into_iter().skip(1) {
+                collector.add(label.clone(), source_lbl, location, extra);
+            }
+            if count > MAX_SAMPLES {
+                let entry_hits = collector.total_hits.entry(label.clone()).or_insert(0);
+                *entry_hits += count.saturating_sub(MAX_SAMPLES);
+                if let Some(ev_list) = collector.evidence.get_mut(&label) {
+                    if let Some(ev) = ev_list
+                        .iter_mut()
+                        .find(|e| e.source == source_lbl && e.location == location)
+                    {
+                        ev.hit_count = count;
+                    }
+                }
+            }
+        }
+    }
+
+    // Read & scan individual DBPF entries (sorted by offset for fast sequential I/O)
+    entries.sort_unstable_by_key(|e| e.offset);
+    let mut raw_buf = Vec::with_capacity(64 * 1024);
+    let mut seen_bytes = 0usize;
+    let max_total_bytes = 96 * 1024 * 1024usize;
+
+    for e in entries.iter().take(4_000) {
+        if seen_bytes > max_total_bytes {
+            break;
+        }
+        if file.seek(SeekFrom::Start(e.offset)).is_err() {
+            continue;
+        }
+        raw_buf.resize(e.comp_size, 0);
+        if file.read_exact(&mut raw_buf).is_err() {
+            continue;
+        }
+        seen_bytes += e.comp_size;
+        if e.compressed {
+            if let Some(decoded) = decompress_refpack(&raw_buf) {
+                extract_script_mod_hits(&decoded, location, collector);
+                extract_cc_object_names(&decoded, location, collector);
+            } else {
+                extract_script_mod_hits(&raw_buf, location, collector);
+                extract_cc_object_names(&raw_buf, location, collector);
+            }
+        } else {
+            extract_script_mod_hits(&raw_buf, location, collector);
+            extract_cc_object_names(&raw_buf, location, collector);
+        }
+        let _ = (e.type_id, e.group, e.inst_hi, e.inst_lo);
+    }
+
+    // Also do a fast raw streaming pass on large containers (.nhd / TravelDB) so no NRaas / script mod trace is ever missed
+    if let Ok(len) = file.metadata().map(|m| m.len()) {
+        if len <= 220 * 1024 * 1024 && file.seek(SeekFrom::Start(0)).is_ok() {
+            let mut full = Vec::new();
+            if file.read_to_end(&mut full).is_ok() {
+                extract_script_mod_hits(&full, location, collector);
+                extract_cc_object_names(&full, location, collector);
+            }
+        }
+    }
+
+    idx_count
+}
+
+fn infer_world_name(save_dir: &Path) -> String {
+    if let Ok(entries) = fs::read_dir(save_dir) {
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.to_ascii_lowercase().ends_with(".nhd") {
+                if let Some((world, _)) = name.rsplit_once("_0x") {
+                    if !world.trim().is_empty() {
+                        return world.trim().to_string();
+                    }
+                }
+                return name.trim_end_matches(".nhd").to_string();
+            }
+        }
+    }
+    save_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Sims 3 Save")
+        .trim_end_matches(".sims3")
+        .to_string()
+}
+
+pub fn scan_sims3_path(
+    path: &Path,
+    on_progress: &(dyn Fn(ScanProgress) + Sync),
+) -> Result<ScanResult, String> {
+    if !path.is_dir() {
+        return Err("Select a .sims3 save folder or your Documents\\Electronic Arts\\The Sims 3 folder.".into());
+    }
+    let started = Instant::now();
+    let save_dir = resolve_save_dir(path)
+        .ok_or_else(|| "No .sims3 save folder or .nhd file found in the selected folder.".to_string())?;
+    let user_dir = infer_sims3_user_folder(path);
+    let install_dir = find_sims3_install_dir();
+
+    let folder_name = save_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("save.sims3")
+        .to_string();
+    let world_name = infer_world_name(&save_dir);
+
+    on_progress(ScanProgress {
+        stage: "metadata".into(),
+        message: "Indexing official Base Game/DLC packages to exclude vanilla assets...".into(),
+        files_done: 0,
+        files_total: 1,
+        chunks_scanned: 0,
+        elapsed_ms: started.elapsed().as_millis(),
+    });
+    let official_tgis = install_dir
+        .as_deref()
+        .map(build_official_tgi_set)
+        .unwrap_or_default();
+
+    let user_index = if let Some(ref udir) = user_dir {
+        on_progress(ScanProgress {
+            stage: "metadata".into(),
+            message: "Indexing Mods/Packages and DCCache from The Sims 3 folder...".into(),
+            files_done: 0,
+            files_total: 1,
+            chunks_scanned: 0,
+            elapsed_ms: started.elapsed().as_millis(),
+        });
+        build_user_mod_index(udir)
+    } else {
+        UserModIndex {
+            tgi_to_pkg: HashMap::new(),
+            package_count: 0,
+            dbc_count: 0,
+            ebc_count: 0,
+            world_count: 0,
+        }
+    };
+
+    let mut dbpf_files: Vec<(PathBuf, String)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&save_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_string();
+            let low = name.to_ascii_lowercase();
+            if low.ends_with(".nhd") || low.ends_with(".package") || low == "meta.data" {
+                dbpf_files.push((p, name));
+            }
+        }
+    }
+    dbpf_files.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let total_files = dbpf_files.len();
+    on_progress(ScanProgress {
+        stage: "metadata".into(),
+        message: format!("Scanning {world_name} ({total_files} DBPF files)..."),
+        files_done: 0,
+        files_total: total_files,
+        chunks_scanned: 0,
+        elapsed_ms: started.elapsed().as_millis(),
+    });
+
+    let mut collector = Sims3Collector::default();
+    let mut total_entries = 0usize;
+
+    for (idx, (fp, name)) in dbpf_files.iter().enumerate() {
+        on_progress(ScanProgress {
+            stage: "deep_mca".into(),
+            message: format!("Parsing {name} ({}/{total_files})...", idx + 1),
+            files_done: idx,
+            files_total: total_files,
+            chunks_scanned: total_entries,
+            elapsed_ms: started.elapsed().as_millis(),
+        });
+        total_entries += scan_dbpf_file(fp, name, &official_tgis, &user_index, &mut collector);
+    }
+
+    // Record custom world as a detected entry so users immediately see it
+    collector.add(
+        format!("World: {world_name}"),
+        "world file",
+        &folder_name,
+        format!("{world_name} (.nhd)"),
+    );
+
+    let mut sibling_folders = Vec::new();
+    if user_dir.is_some() {
+        sibling_folders.push(format!(
+            "Sims 3 folder ({} .package, {} .dbc, {} .ebc, {} .world)",
+            user_index.package_count, user_index.dbc_count, user_index.ebc_count, user_index.world_count
+        ));
+    }
+    let mut warnings = Vec::new();
+    if user_dir.is_none() {
+        warnings.push("Missing Documents\\Electronic Arts\\The Sims 3 folder (CC filenames unavailable)".into());
+    }
+    if install_dir.is_none() {
+        warnings.push("Sims 3 game install not found (Base Game/DLC TGIs not excluded)".into());
+    }
+
+    let mut mods: Vec<DetectedMod> = collector
+        .evidence
+        .into_iter()
+        .map(|(id, mut evidence)| {
+            evidence.sort_by(|a, b| b.hit_count.cmp(&a.hit_count));
+            evidence.truncate(MAX_EVIDENCE_PER_MOD);
+            let total_hits = collector
+                .total_hits
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| evidence.iter().map(|e| e.hit_count).sum());
+            let is_unmatched_cc = id.starts_with("CC: ") || id.contains("(unverified DLC)");
+            DetectedMod {
+                id,
+                detected_version: None,
+                bucket: if is_unmatched_cc && user_dir.is_some() && !official_tgis.is_empty() {
+                    ModBucket::HistoricalRemoved
+                } else {
+                    ModBucket::Active
+                },
+                is_client_only: false,
+                total_hits,
+                evidence,
+            }
+        })
+        .collect();
+
+    mods.sort_by(|a, b| {
+        a.bucket
+            .cmp(&b.bucket)
+            .then_with(|| b.total_hits.cmp(&a.total_hits))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let metadata = ScanMetadata {
+        level_name: world_name.clone(),
+        folder_name,
+        mc_version: "The Sims 3".into(),
+        data_version: 3,
+        loader: "sims3".into(),
+        dimensions: vec![world_name],
+        total_mca_files: total_files,
+        total_chunks_scanned: total_entries,
+        total_block_entities_scanned: official_tgis.len(),
+        sibling_folders,
+        skipped_binary_caches: warnings,
+        elapsed_ms: started.elapsed().as_millis(),
+    };
+
+    on_progress(ScanProgress {
+        stage: "complete".into(),
+        message: format!(
+            "Scanned {total_entries} DBPF entries · {} mods/CC found (excluded {} official DLC TGIs)",
+            mods.len(),
+            official_tgis.len()
+        ),
+        files_done: total_files,
+        files_total: total_files,
+        chunks_scanned: total_entries,
+        elapsed_ms: metadata.elapsed_ms,
+    });
+
+    Ok(ScanResult { metadata, mods })
+}
+
+pub fn discover_sims3_saves() -> Vec<DetectedSave> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut roots = Vec::new();
+
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        roots.push(home.join("Documents").join("Electronic Arts").join("The Sims 3").join("Saves"));
+        roots.push(home.join("OneDrive").join("Documents").join("Electronic Arts").join("The Sims 3").join("Saves"));
+    }
+
+    for root in roots {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let folder_name = ent.file_name().to_string_lossy().to_string();
+            if !folder_name.to_ascii_lowercase().ends_with(".sims3") {
+                continue;
+            }
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if !seen.insert(canon) {
+                continue;
+            }
+            let level_name = infer_world_name(&p);
+            let modified_secs = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            out.push(DetectedSave {
+                path: p,
+                level_name,
+                folder_name,
+                mc_version: "Sims 3".into(),
+                launcher: "The Sims 3".into(),
+                modified_secs,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| b.modified_secs.cmp(&a.modified_secs));
+    out
+}
+###__INDEXA_FILE_END:rust/src/sims3_scanner.rs
 ###__INDEXA_FILE_BEGIN:src-tauri/Cargo.toml
 [package]
 name = "indexa-tauri"
@@ -3023,6 +4148,8 @@ fn main() {
 mod nbt;
 #[path = "../../rust/src/scanner.rs"]
 mod scanner;
+#[path = "../../rust/src/sims3_scanner.rs"]
+mod sims3_scanner;
 
 use serde::Serialize;
 use std::path::PathBuf;
@@ -3144,6 +4271,7 @@ fn map_source(raw: &str) -> &'static str {
         "chunk attachments" => "block_entity_component",
         "entities/" => "entity_data",
         "poi/" => "poi_data",
+        "script mod" | "script assembly" | "DBPF resource" | "package ref" | "world file" | "CC object" | "CC CAS part" | "CC outfit" | "CC texture" | "installed CC/mod" => "global_data_dat",
         _ => "global_data_dat",
     }
 }
@@ -3165,7 +4293,7 @@ fn to_js_result(res: scanner::ScanResult) -> JsScanResult {
         Some(m.folder_name)
     };
     let loader = match m.loader.as_str() {
-        "neoforge" | "forge" | "fabric" | "quilt" | "vanilla" => m.loader,
+        "neoforge" | "forge" | "fabric" | "quilt" | "vanilla" | "sims3" => m.loader,
         _ => "unknown".to_string(),
     };
     JsScanResult {
@@ -3270,6 +4398,65 @@ async fn discover_native_saves() -> Result<Vec<JsDetectedSave>, String> {
     let saves = tauri::async_runtime::spawn_blocking(|| scanner::discover_launcher_saves(&[]))
         .await
         .map_err(|e| format!("Discovery failed: {e}"))?;
+    Ok(saves
+        .into_iter()
+        .map(|s| JsDetectedSave {
+            path: s.path.to_string_lossy().into_owned(),
+            level_name: s.level_name,
+            folder_name: s.folder_name,
+            mc_version: s.mc_version,
+            launcher: s.launcher,
+            modified_secs: s.modified_secs,
+        })
+        .collect())
+}
+
+fn run_sims3_scan(window: tauri::Window, path: PathBuf) -> Result<JsScanResult, String> {
+    let res = sims3_scanner::scan_sims3_path(&path, &|p| {
+        let _ = window.emit(
+            "scan-progress",
+            JsScanProgress {
+                stage: p.stage,
+                message: p.message,
+                files_done: p.files_done,
+                files_total: p.files_total,
+                chunks_scanned: p.chunks_scanned,
+                block_entities_scanned: 0,
+                elapsed_ms: p.elapsed_ms as u64,
+            },
+        );
+    });
+    trim_process_memory();
+    res.map(to_js_result)
+}
+
+#[tauri::command]
+async fn pick_and_scan_sims3_save(window: tauri::Window) -> Result<Option<JsScanResult>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .map_err(|e| format!("Dialog error: {e}"))?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || run_sims3_scan(window, path))
+        .await
+        .map_err(|e| format!("Sims 3 scan task failed: {e}"))??;
+    Ok(Some(result))
+}
+
+#[tauri::command]
+async fn scan_sims3_path_cmd(window: tauri::Window, path: String) -> Result<JsScanResult, String> {
+    let pb = PathBuf::from(path);
+    tauri::async_runtime::spawn_blocking(move || run_sims3_scan(window, pb))
+        .await
+        .map_err(|e| format!("Sims 3 scan task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn discover_sims3_saves_cmd() -> Result<Vec<JsDetectedSave>, String> {
+    let saves = tauri::async_runtime::spawn_blocking(sims3_scanner::discover_sims3_saves)
+        .await
+        .map_err(|e| format!("Sims 3 discovery failed: {e}"))?;
     Ok(saves
         .into_iter()
         .map(|s| JsDetectedSave {
@@ -3402,6 +4589,9 @@ fn main() {
             pick_and_scan_zip,
             scan_native_path,
             discover_native_saves,
+            pick_and_scan_sims3_save,
+            scan_sims3_path_cmd,
+            discover_sims3_saves_cmd,
             trim_memory,
             curseforge_search,
             open_external_url,
@@ -3428,6 +4618,7 @@ import type { RecentWorldRecord } from './recentWorlds';
 import type { DiscoveredWorld } from './saveDiscovery';
 import type { DroppedSavePayload } from './scanner/dropEntries';
 import { isTauriApp, openExternalUrl } from './desktopBridge';
+import type { GameId } from './games';
 import { isDesktopBridge } from './scannerBridge';
 import type { ResolvedMod } from './types';
 import { useSaveScanner } from './useSaveScanner';
@@ -3435,6 +4626,19 @@ import { useSaveScanner } from './useSaveScanner';
 type Route = 'landing' | 'app';
 
 const TONE_STORAGE_KEY = 'indexa_preview_tone';
+const GAME_STORAGE_KEY = 'indexa_active_game';
+
+function readInitialGame(): GameId {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(GAME_STORAGE_KEY);
+      if (saved === 'sims3') return 'sims3';
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'minecraft';
+}
 
 function readInitialTone(): PreviewTone {
   try {
@@ -3464,6 +4668,7 @@ function setReactInputValue(el: HTMLInputElement, value: string): void {
 
 export default function App() {
   const [route, setRoute] = useState<Route>(readInitialRoute);
+  const [activeGame, setActiveGame] = useState<GameId>(readInitialGame);
   const [tone, setTone] = useState<PreviewTone>(readInitialTone);
   const [hideClientOnly, setHideClientOnly] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -3496,6 +4701,7 @@ export default function App() {
     startScan,
     reResolve,
     cancelScan,
+    reset,
   } = useSaveScanner();
 
   useEffect(() => {
@@ -3505,6 +4711,16 @@ export default function App() {
       folderInput.setAttribute('directory', '');
     }
   }, []);
+
+  useEffect(() => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(GAME_STORAGE_KEY, activeGame);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [activeGame]);
 
   useEffect(() => {
     try {
@@ -3570,11 +4786,11 @@ export default function App() {
     if (isDesktopBridge()) {
       setSelectedIds(new Set());
       setFocusedModId(null);
-      void startScan({ kind: 'native' });
+      void startScan({ kind: activeGame === 'sims3' ? 'native-sims3' : 'native' });
       return;
     }
     folderInputRef.current?.click();
-  }, [startScan]);
+  }, [startScan, activeGame]);
 
   const handlePickZip = useCallback(() => {
     if (isTauriApp()) {
@@ -3874,6 +5090,8 @@ export default function App() {
         />
       ) : (
         <WorkspaceView
+          activeGame={activeGame}
+          onChangeGame={setActiveGame}
           status={status}
           progress={progress}
           metadata={scanResult?.metadata ?? null}
@@ -3889,7 +5107,15 @@ export default function App() {
           onSetSelectedIds={setSelectedIds}
           focusedModId={focusedModId}
           onFocusMod={setFocusedModId}
-          onReturnLanding={() => navigate('landing')}
+          onReturnLanding={() => {
+            if (isTauriApp()) {
+              setSelectedIds(new Set());
+              setFocusedModId(null);
+              reset();
+            } else {
+              navigate('landing');
+            }
+          }}
           onOpenDesktopInfo={() => setDesktopInfoOpen(true)}
           onOpenProxySettings={() => setProxyOpen(true)}
           onRunDemo={handleRunDemo}
@@ -4393,6 +5619,261 @@ export function DesktopInfoDialog({ onOpenWebApp, onClose }: DesktopInfoDialogPr
   );
 }
 ###__INDEXA_FILE_END:src/components/DesktopInfoDialog.tsx
+###__INDEXA_FILE_BEGIN:src/components/GameDialPicker.tsx
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { GameDefinition, GameId } from '../games';
+
+interface GameDialPickerProps {
+  games: readonly GameDefinition[];
+  value: GameId;
+  onChange: (gameId: GameId) => void;
+}
+
+/**
+ * 1:1 iOS-style 3D cylinder wheel dial picker modeled directly on Backwoods-Wiki TitleDialPicker.
+ * Dynamically renders any number of games from GAME_REGISTRY.
+ */
+export function GameDialPicker({ games, value, onChange }: GameDialPickerProps) {
+  const initialIndex = Math.max(
+    0,
+    games.findIndex((g) => g.id === value)
+  );
+  const [position, setPosition] = useState<number>(initialIndex);
+  const [selectedIndex, setSelectedIndex] = useState<number>(initialIndex);
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+
+  const dragStartY = useRef<number>(0);
+  const dragStartPos = useRef<number>(0);
+  const positionRef = useRef<number>(initialIndex);
+  const valueRef = useRef<GameId>(value);
+  const animFrameId = useRef<number | null>(null);
+  const isSettling = useRef<boolean>(false);
+  const onChangeRef = useRef(onChange);
+  const gamesRef = useRef(games);
+
+  onChangeRef.current = onChange;
+  gamesRef.current = games;
+  positionRef.current = position;
+  valueRef.current = value;
+
+  const itemHeight = 44;
+  const viewportHeight = 48;
+
+  const maxIndex = Math.max(0, games.length - 1);
+  const widestCh = Math.max(...games.map((g) => g.dialWidthCh), 6);
+
+  const animateToTarget = useCallback((targetIndex: number, notifyParent = true) => {
+    if (animFrameId.current !== null) {
+      cancelAnimationFrame(animFrameId.current);
+      animFrameId.current = null;
+    }
+
+    const clamped = Math.max(0, Math.min(gamesRef.current.length - 1, targetIndex));
+    isSettling.current = true;
+
+    const step = () => {
+      const prev = positionRef.current;
+      const diff = clamped - prev;
+      if (Math.abs(diff) < 0.005) {
+        isSettling.current = false;
+        animFrameId.current = null;
+        positionRef.current = clamped;
+        setPosition(clamped);
+        setSelectedIndex(clamped);
+        const chosen = gamesRef.current[clamped];
+        if (notifyParent && chosen && chosen.id !== valueRef.current) {
+          onChangeRef.current(chosen.id);
+        }
+        return;
+      }
+      const next = prev + diff * 0.22;
+      positionRef.current = next;
+      setPosition(next);
+      animFrameId.current = requestAnimationFrame(step);
+    };
+
+    animFrameId.current = requestAnimationFrame(step);
+  }, []);
+
+  // Only sync when the controlled `value` prop actually changes externally.
+  useEffect(() => {
+    const idx = gamesRef.current.findIndex((g) => g.id === value);
+    if (idx < 0 || isDragging) return;
+    if (Math.round(positionRef.current) !== idx) {
+      animateToTarget(idx, false);
+    } else if (selectedIndex !== idx) {
+      setSelectedIndex(idx);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value]);
+
+  const handleDragEnd = useCallback(() => {
+    if (!isDragging) return;
+    setIsDragging(false);
+    const targetIndex = Math.max(
+      0,
+      Math.min(gamesRef.current.length - 1, Math.round(positionRef.current))
+    );
+    animateToTarget(targetIndex);
+  }, [isDragging, animateToTarget]);
+
+  const handlePointerDown = (clientY: number) => {
+    if (animFrameId.current !== null) {
+      cancelAnimationFrame(animFrameId.current);
+      animFrameId.current = null;
+    }
+    isSettling.current = false;
+    setIsDragging(true);
+    dragStartY.current = clientY;
+    dragStartPos.current = positionRef.current;
+  };
+
+  const handlePointerMove = useCallback(
+    (clientY: number) => {
+      if (!isDragging) return;
+      const deltaY = clientY - dragStartY.current;
+      const posDelta = -deltaY / itemHeight;
+      const rawPos = dragStartPos.current + posDelta;
+
+      let boundedPos = rawPos;
+      if (rawPos < 0) {
+        boundedPos = rawPos * 0.3;
+      } else if (rawPos > maxIndex) {
+        boundedPos = maxIndex + (rawPos - maxIndex) * 0.3;
+      }
+      setPosition(boundedPos);
+    },
+    [isDragging, maxIndex]
+  );
+
+  useEffect(() => {
+    if (!isDragging) return;
+    const onMove = (e: MouseEvent) => handlePointerMove(e.clientY);
+    const onUp = () => handleDragEnd();
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [isDragging, handlePointerMove, handleDragEnd]);
+
+  useEffect(() => {
+    return () => {
+      if (animFrameId.current !== null) {
+        cancelAnimationFrame(animFrameId.current);
+      }
+    };
+  }, []);
+
+  const handleWheel = (e: React.WheelEvent) => {
+    e.preventDefault();
+    if (isDragging) return;
+    const delta = e.deltaY > 0 ? 1 : -1;
+    const nextIndex = Math.max(0, Math.min(maxIndex, selectedIndex + delta));
+    if (nextIndex !== selectedIndex) {
+      animateToTarget(nextIndex);
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      animateToTarget(Math.min(maxIndex, selectedIndex + 1));
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      animateToTarget(Math.max(0, selectedIndex - 1));
+    }
+  };
+
+  const clampedPos = Math.max(0, Math.min(maxIndex, position));
+  const lowIdx = Math.floor(clampedPos);
+  const highIdx = Math.min(maxIndex, lowIdx + 1);
+  const frac = clampedPos - lowIdx;
+  const lowW = games[lowIdx]?.dialWidthCh ?? widestCh;
+  const highW = games[highIdx]?.dialWidthCh ?? lowW;
+  const displayWidthCh = lowW + (highW - lowW) * frac;
+
+  return (
+    <span
+      role="listbox"
+      aria-label="Select game"
+      tabIndex={0}
+      onKeyDown={handleKeyDown}
+      onMouseDown={(e) => {
+        e.preventDefault();
+        handlePointerDown(e.clientY);
+      }}
+      onTouchStart={(e) => {
+        if (e.touches.length === 1) {
+          handlePointerDown(e.touches[0].clientY);
+        }
+      }}
+      onTouchMove={(e) => {
+        if (isDragging && e.touches.length === 1) {
+          handlePointerMove(e.touches[0].clientY);
+        }
+      }}
+      onTouchEnd={handleDragEnd}
+      onWheel={handleWheel}
+      style={{
+        height: `${viewportHeight}px`,
+        width: `${displayWidthCh}ch`,
+      }}
+      className={`relative inline-flex items-center justify-center align-middle overflow-hidden select-none touch-none ${
+        isDragging ? 'cursor-grabbing' : 'cursor-grab'
+      }`}
+      title="Scroll, drag, or click to switch game"
+    >
+      <span
+        className="relative w-full h-full flex items-center justify-center"
+        style={{ perspective: '400px', transformStyle: 'preserve-3d' }}
+      >
+        {games.map((game, idx) => {
+          const offset = idx - position;
+          const absOffset = Math.abs(offset);
+          if (absOffset > 2.0) return null;
+
+          const translateY = offset * itemHeight;
+          const rotateX = -offset * 35;
+          const scale = Math.max(0.7, 1 - absOffset * 0.15);
+          const opacity = Math.max(0, 1 - absOffset * 0.85);
+          const isCenter = absOffset < 0.35;
+
+          return (
+            <span
+              key={game.id}
+              role="option"
+              aria-selected={idx === selectedIndex}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!isDragging) {
+                  if (idx !== selectedIndex) {
+                    animateToTarget(idx);
+                  } else if (games.length > 1) {
+                    animateToTarget((idx + 1) % games.length);
+                  }
+                }
+              }}
+              style={{
+                height: `${itemHeight}px`,
+                transform: `translateY(${translateY}px) rotateX(${rotateX}deg) scale(${scale})`,
+                opacity,
+                zIndex: Math.round(10 - absOffset * 2),
+              }}
+              className={`absolute left-0 right-0 flex items-center justify-center whitespace-nowrap font-editorial font-normal tracking-[-0.02em] select-none transition-colors duration-75 ${
+                isCenter ? 'text-white' : 'text-neutral-500'
+              }`}
+            >
+              {game.label}
+            </span>
+          );
+        })}
+      </span>
+    </span>
+  );
+}
+###__INDEXA_FILE_END:src/components/GameDialPicker.tsx
 ###__INDEXA_FILE_BEGIN:src/components/LandingView.tsx
 interface LandingViewProps {
   onOpenApp: () => void;
@@ -5034,8 +6515,10 @@ import {
   X,
 } from 'lucide-react';
 import { SharpCheckbox, SharpSelect, type SelectOption } from './Controls';
+import { GameDialPicker } from './GameDialPicker';
 import { ReportDocument, type PreviewTone } from './ReportDocument';
 import { isTauriApp } from '../desktopBridge';
+import { GAME_REGISTRY, getGameDefinition, type GameId } from '../games';
 import type { RecentWorldRecord } from '../recentWorlds';
 import type { DiscoveredWorld } from '../saveDiscovery';
 import { captureDataTransferResolver, type DroppedSavePayload } from '../scanner/dropEntries';
@@ -5052,6 +6535,8 @@ type BucketFilter = 'all' | ModBucket;
 type BatchFormat = 'markdown' | 'json' | 'csv';
 
 interface WorkspaceViewProps {
+  activeGame: GameId;
+  onChangeGame: (game: GameId) => void;
   status: ScanProgressEvent['stage'];
   progress: ScanProgressEvent;
   metadata: ScanMetadata | null;
@@ -5109,6 +6594,8 @@ const BUCKET_SHORT_LABEL: Record<ModBucket, string> = {
 };
 
 export function WorkspaceView({
+  activeGame,
+  onChangeGame,
   status,
   progress,
   metadata,
@@ -5143,6 +6630,7 @@ export function WorkspaceView({
   onReResolve,
   onModRowContextMenu,
 }: WorkspaceViewProps) {
+  const gameDef = getGameDefinition(activeGame);
   const [search, setSearch] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [bucketFilter, setBucketFilter] = useState<BucketFilter>('all');
@@ -5371,19 +6859,13 @@ export function WorkspaceView({
       >
         <header className="border-b border-neutral-800 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 bg-black shrink-0">
           <div className="flex items-center gap-4 min-w-0">
-            {isTauriApp() ? (
-              <span className="font-editorial font-normal text-2xl leading-none text-white whitespace-nowrap shrink-0 select-none">
-                Indexa
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={onReturnLanding}
-                className="font-editorial font-normal text-2xl leading-none text-white hover:text-neutral-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Indexa
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={onReturnLanding}
+              className="font-editorial font-normal text-2xl leading-none text-white hover:text-neutral-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Indexa
+            </button>
             <div className="flex items-center gap-3 border-l border-neutral-800 pl-3">
               {!isTauriApp() ? (
                 <button
@@ -5582,7 +7064,7 @@ export function WorkspaceView({
                 <X className="w-3.5 h-3.5" strokeWidth={1.6} />
                 <span>Cancel Scan</span>
               </button>
-            ) : (
+            ) : metadata || gameDef.supportsDemo ? (
               <button
                 type="button"
                 onClick={metadata ? onReResolve : onRunDemo}
@@ -5591,7 +7073,7 @@ export function WorkspaceView({
                 <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.6} />
                 <span>{metadata ? 'Re-resolve' : 'Demo World'}</span>
               </button>
-            )}
+            ) : null}
             <button
               type="button"
               onClick={onPickFolder}
@@ -5703,7 +7185,9 @@ export function WorkspaceView({
                   <p className="text-xs text-neutral-500">
                     {metadata
                       ? 'No mods match your search or bucket filter.'
-                      : 'Load a save folder, .zip archive, or Demo World to inspect detected mods.'}
+                      : gameDef.supportsDemo
+                        ? 'Load a save folder, .zip archive, or Demo World to inspect detected mods.'
+                        : 'Load a save folder to inspect detected mods and CC.'}
                   </p>
                   {metadata ? (
                     <button
@@ -5717,7 +7201,7 @@ export function WorkspaceView({
                     >
                       Clear Filters
                     </button>
-                  ) : (
+                  ) : gameDef.supportsDemo ? (
                     <button
                       type="button"
                       onClick={onRunDemo}
@@ -5725,7 +7209,7 @@ export function WorkspaceView({
                     >
                       Load Demo World
                     </button>
-                  )}
+                  ) : null}
                 </div>
               ) : (
                 visibleMods.map((mod) => {
@@ -5857,25 +7341,39 @@ export function WorkspaceView({
               <div className="relative flex-1 flex flex-col items-center justify-center p-8 text-center bg-black overflow-y-auto">
                 <div className="pointer-events-none absolute inset-0 bg-quota-pattern opacity-60" />
                 <div className="relative z-10 w-full max-w-md space-y-4 my-auto">
-                  <h2 className="font-editorial font-normal text-3xl sm:text-4xl tracking-[-0.02em] text-white">
-                    {errorMessage ? 'Unable to Read Save' : 'Drop a Minecraft Save'}
-                  </h2>
-                  <p className="text-xs sm:text-sm leading-relaxed text-neutral-400">
+                  <h2 className="font-editorial font-normal text-3xl sm:text-4xl tracking-[-0.02em] text-white inline-flex items-center justify-center gap-2 flex-wrap">
                     {errorMessage ? (
-                      errorMessage
+                      'Unable to Read Save'
                     ) : (
                       <>
-                        Drop a Java 1.13+ world folder or <code className="font-mono text-neutral-200">.zip</code> archive to parse <code className="font-mono text-neutral-200">level.dat</code>, <code className="font-mono text-neutral-200">data/*.dat</code>, and Anvil <code className="font-mono text-neutral-200">.mca</code> chunks locally.
+                        <span>Drop a</span>
+                        <GameDialPicker
+                          games={GAME_REGISTRY}
+                          value={activeGame}
+                          onChange={onChangeGame}
+                        />
+                        <span>Save</span>
                       </>
                     )}
+                  </h2>
+                  <p className="text-xs sm:text-sm leading-relaxed text-neutral-400">
+                    {errorMessage ? errorMessage : gameDef.emptySubtitle}
                   </p>
+                  {!errorMessage && gameDef.warningNote ? (
+                    <div className="border border-neutral-800 bg-neutral-950 px-3 py-2 text-left text-[11px] leading-relaxed text-neutral-400">
+                      <span className="font-mono uppercase tracking-[0.08em] text-neutral-300 mr-1.5">
+                        Note:
+                      </span>
+                      {gameDef.warningNote}
+                    </div>
+                  ) : null}
                   <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                     <button
                       type="button"
                       onClick={onPickFolder}
                       className="h-9 px-4 border border-white bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors cursor-pointer"
                     >
-                      Browse Folder
+                      {gameDef.browseLabel}
                     </button>
                     <button
                       type="button"
@@ -5891,13 +7389,15 @@ export function WorkspaceView({
                     >
                       Import .zip
                     </button>
-                    <button
-                      type="button"
-                      onClick={onRunDemo}
-                      className="h-9 px-3.5 border border-neutral-800 bg-black text-neutral-200 text-xs hover:border-neutral-500 hover:text-white transition-colors cursor-pointer"
-                    >
-                      Demo World
-                    </button>
+                    {gameDef.supportsDemo ? (
+                      <button
+                        type="button"
+                        onClick={onRunDemo}
+                        className="h-9 px-3.5 border border-neutral-800 bg-black text-neutral-200 text-xs hover:border-neutral-500 hover:text-white transition-colors cursor-pointer"
+                      >
+                        Demo World
+                      </button>
+                    ) : null}
                   </div>
                   {discoveredWorlds.length > 0 ? (
                     <div className="pt-3 w-full text-left">
@@ -6284,14 +7784,19 @@ export function openExternalUrl(url: string): void {
 }
 
 export async function tauriPickAndScan(
-  mode: 'folder' | 'zip',
+  mode: 'folder' | 'zip' | 'sims3-folder',
   onProgress?: (event: ScanProgressEvent) => void
 ): Promise<{ cancelled: boolean; result?: ScanResult }> {
   const unlisten = onProgress
     ? await tauriListen<ScanProgressEvent>('scan-progress', onProgress)
     : () => {};
   try {
-    const cmd = mode === 'zip' ? 'pick_and_scan_zip' : 'pick_and_scan_save';
+    const cmd =
+      mode === 'zip'
+        ? 'pick_and_scan_zip'
+        : mode === 'sims3-folder'
+          ? 'pick_and_scan_sims3_save'
+          : 'pick_and_scan_save';
     const res = await tauriInvoke<ScanResult | null>(cmd);
     if (!res) {
       return { cancelled: true };
@@ -6343,6 +7848,65 @@ export async function pickNativeSaveFolder(): Promise<{
   return { cancelled: false, rootDir: data.rootDir, entries };
 }
 ###__INDEXA_FILE_END:src/desktopBridge.ts
+###__INDEXA_FILE_BEGIN:src/games.ts
+export type GameId = 'minecraft' | 'sims3';
+
+export interface GameDefinition {
+  id: GameId;
+  label: string;
+  dialWidthCh: number;
+  emptySubtitle: string;
+  warningNote?: string;
+  browseLabel: string;
+  locateLabel: string;
+  idleStatus: string;
+  supportsModApis: boolean;
+  supportsZip: boolean;
+  supportsDemo: boolean;
+  supportsClientFilter: boolean;
+}
+
+/**
+ * Dynamic registry of supported games.
+ * Add a new entry here to extend the iOS dial picker and workspace automatically.
+ */
+export const GAME_REGISTRY: readonly GameDefinition[] = [
+  {
+    id: 'minecraft',
+    label: 'Minecraft',
+    dialWidthCh: 9.2,
+    emptySubtitle:
+      'Drop a Java 1.13+ world folder or .zip archive to parse level.dat, data/*.dat, and Anvil .mca chunks locally.',
+    browseLabel: 'Browse Folder',
+    locateLabel: 'Locate Saves',
+    idleStatus: 'Ready to scan a Java 1.13+ save folder or .zip archive',
+    supportsModApis: true,
+    supportsZip: true,
+    supportsDemo: true,
+    supportsClientFilter: true,
+  },
+  {
+    id: 'sims3',
+    label: 'Sims 3',
+    dialWidthCh: 6.4,
+    emptySubtitle:
+      'Drop or browse a .sims3 save folder or your Documents\\Electronic Arts\\The Sims 3 folder to parse DBPF containers locally.',
+    warningNote:
+      'Most accurate when your Documents\\Electronic Arts\\The Sims 3 folder (and Base Game/DLC install) is present — lets Indexa exclude official DLC and match CC TGIs to exact .package / .dbc / .ebc filenames.',
+    browseLabel: 'Browse .sims3',
+    locateLabel: 'Locate Saves',
+    idleStatus: 'Ready to scan a The Sims 3 (.sims3) save or user folder',
+    supportsModApis: false,
+    supportsZip: false,
+    supportsDemo: false,
+    supportsClientFilter: false,
+  },
+] as const;
+
+export function getGameDefinition(id: GameId): GameDefinition {
+  return GAME_REGISTRY.find((g) => g.id === id) ?? GAME_REGISTRY[0];
+}
+###__INDEXA_FILE_END:src/games.ts
 ###__INDEXA_FILE_BEGIN:src/index.css
 @import "tailwindcss";
 
@@ -7323,6 +8887,7 @@ export function loadRecentWorlds(): RecentWorldRecord[] {
           typeof item === 'object' &&
           typeof (item as RecentWorldRecord).id === 'string' &&
           typeof (item as RecentWorldRecord).levelName === 'string' &&
+          (item as RecentWorldRecord).sourceKind !== 'demo' &&
           Boolean((item as RecentWorldRecord).metadata) &&
           Array.isArray((item as RecentWorldRecord).mods)
       )
@@ -7361,6 +8926,9 @@ export function upsertRecentWorld(
   resolvedMods: ResolvedMod[],
   sourceKind: RecentSourceKind
 ): RecentWorldRecord[] {
+  if (sourceKind === 'demo') {
+    return current.filter((item) => item.sourceKind !== 'demo');
+  }
   const id = makeRecentWorldId(scanResult.metadata, sourceKind);
   const entry: RecentWorldRecord = {
     id,
@@ -9844,6 +11412,12 @@ export async function pickAndScanNativeZip(
   return tauriPickAndScan('zip', options.onProgress);
 }
 
+export async function pickAndScanNativeSims3(
+  options: ScannerBridgeOptions = {}
+): Promise<{ cancelled: boolean; result?: ScanResult }> {
+  return tauriPickAndScan('sims3-folder', options.onProgress);
+}
+
 export async function scanSaveEntries(
   entries: SaveFileEntry[],
   options: ScannerBridgeOptions = {}
@@ -9959,7 +11533,7 @@ export interface ScanMetadata {
   folderName?: string;
   mcVersion: string;
   dataVersion: number;
-  loader: 'neoforge' | 'forge' | 'fabric' | 'quilt' | 'vanilla' | 'unknown';
+  loader: 'neoforge' | 'forge' | 'fabric' | 'quilt' | 'vanilla' | 'sims3' | 'unknown';
   dimensions: string[];
   totalMcaFiles: number;
   totalChunksScanned: number;
@@ -10018,6 +11592,7 @@ import {
 import { trimNativeMemory } from './desktopBridge';
 import {
   pickAndScanNativeSave,
+  pickAndScanNativeSims3,
   pickAndScanNativeZip,
   scanDemoWorld,
   scanFileList,
@@ -10042,6 +11617,7 @@ export type ScanSource =
   | { kind: 'demo' }
   | { kind: 'native' }
   | { kind: 'native-zip' }
+  | { kind: 'native-sims3' }
   | { kind: 'zip'; file: File }
   | { kind: 'files'; files: FileList | File[] }
   | { kind: 'entries'; entries: SaveFileEntry[]; folderName?: string }
@@ -10182,6 +11758,14 @@ export function useSaveScanner() {
             return;
           }
           result = native.result;
+        } else if (source.kind === 'native-sims3') {
+          const native = await pickAndScanNativeSims3(bridgeOptions);
+          if (native.cancelled || !native.result) {
+            setStatus('idle');
+            setProgress(IDLE_PROGRESS);
+            return;
+          }
+          result = native.result;
         } else if (source.kind === 'zip') {
           result = await scanZipFile(source.file, bridgeOptions);
         } else if (source.kind === 'discovered') {
@@ -10238,6 +11822,16 @@ export function useSaveScanner() {
 
         if (controller.signal.aborted) {
           setStatus('cancelled');
+          return;
+        }
+
+        if (result.metadata.loader === 'sims3') {
+          setStatus('complete');
+          setProgress((prev) => ({
+            ...prev,
+            stage: 'complete',
+            message: `Scanned ${result.metadata.totalChunksScanned} DBPF entries · ${initialResolved.length} mods/traces indexed`,
+          }));
           return;
         }
 

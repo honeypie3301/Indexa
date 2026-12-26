@@ -14,8 +14,13 @@ Indexa is built for players who accidentally deleted their `mods/` folder, lost 
 ## Supported Versions & Loaders
 
 - **Minecraft:** Java Edition **1.13+** (string `ResourceLocation` identifiers)
+- **The Sims 3:** `.sims3` save folders or `Documents\Electronic Arts\The Sims 3` (DBPF v2.0 + RefPack `0x10FB` containers)
 - **Loaders:** **NeoForge**, **Forge**, **Fabric**, **Quilt**, and **Vanilla + datapacks**
-- **Inputs:** Save folder upload, drag-and-drop directory, `.zip` archive, or the built-in synthetic Demo World
+- **Inputs:** Save folder upload, drag-and-drop directory, `.zip` archive, or the built-in synthetic Demo World (Minecraft mode)
+
+### The Sims 3 Note
+
+For **best accuracy** when scanning a Sims 3 save, include or keep your `Documents\Electronic Arts\The Sims 3` folder (and Base Game/DLC install) present alongside the `.sims3` save. That lets Indexa exclude official Base Game/EP/SP DLC TGIs and match custom content references directly to exact `.package`, `.dbc`, and `.ebc` filenames in `Mods/Packages` and `DCCache`.
 
 ## Architecture
 

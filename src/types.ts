@@ -67,7 +67,7 @@ export interface ScanMetadata {
   folderName?: string;
   mcVersion: string;
   dataVersion: number;
-  loader: 'neoforge' | 'forge' | 'fabric' | 'quilt' | 'vanilla' | 'unknown';
+  loader: 'neoforge' | 'forge' | 'fabric' | 'quilt' | 'vanilla' | 'sims3' | 'unknown';
   dimensions: string[];
   totalMcaFiles: number;
   totalChunksScanned: number;

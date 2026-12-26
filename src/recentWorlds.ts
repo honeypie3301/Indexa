@@ -41,6 +41,7 @@ export function loadRecentWorlds(): RecentWorldRecord[] {
           typeof item === 'object' &&
           typeof (item as RecentWorldRecord).id === 'string' &&
           typeof (item as RecentWorldRecord).levelName === 'string' &&
+          (item as RecentWorldRecord).sourceKind !== 'demo' &&
           Boolean((item as RecentWorldRecord).metadata) &&
           Array.isArray((item as RecentWorldRecord).mods)
       )
@@ -79,6 +80,9 @@ export function upsertRecentWorld(
   resolvedMods: ResolvedMod[],
   sourceKind: RecentSourceKind
 ): RecentWorldRecord[] {
+  if (sourceKind === 'demo') {
+    return current.filter((item) => item.sourceKind !== 'demo');
+  }
   const id = makeRecentWorldId(scanResult.metadata, sourceKind);
   const entry: RecentWorldRecord = {
     id,

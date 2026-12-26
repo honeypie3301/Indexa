@@ -17,6 +17,7 @@ import {
 import { trimNativeMemory } from './desktopBridge';
 import {
   pickAndScanNativeSave,
+  pickAndScanNativeSims3,
   pickAndScanNativeZip,
   scanDemoWorld,
   scanFileList,
@@ -41,6 +42,7 @@ export type ScanSource =
   | { kind: 'demo' }
   | { kind: 'native' }
   | { kind: 'native-zip' }
+  | { kind: 'native-sims3' }
   | { kind: 'zip'; file: File }
   | { kind: 'files'; files: FileList | File[] }
   | { kind: 'entries'; entries: SaveFileEntry[]; folderName?: string }
@@ -181,6 +183,14 @@ export function useSaveScanner() {
             return;
           }
           result = native.result;
+        } else if (source.kind === 'native-sims3') {
+          const native = await pickAndScanNativeSims3(bridgeOptions);
+          if (native.cancelled || !native.result) {
+            setStatus('idle');
+            setProgress(IDLE_PROGRESS);
+            return;
+          }
+          result = native.result;
         } else if (source.kind === 'zip') {
           result = await scanZipFile(source.file, bridgeOptions);
         } else if (source.kind === 'discovered') {
@@ -237,6 +247,16 @@ export function useSaveScanner() {
 
         if (controller.signal.aborted) {
           setStatus('cancelled');
+          return;
+        }
+
+        if (result.metadata.loader === 'sims3') {
+          setStatus('complete');
+          setProgress((prev) => ({
+            ...prev,
+            stage: 'complete',
+            message: `Scanned ${result.metadata.totalChunksScanned} DBPF entries · ${initialResolved.length} mods/traces indexed`,
+          }));
           return;
         }
 

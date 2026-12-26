@@ -104,14 +104,19 @@ export function openExternalUrl(url: string): void {
 }
 
 export async function tauriPickAndScan(
-  mode: 'folder' | 'zip',
+  mode: 'folder' | 'zip' | 'sims3-folder',
   onProgress?: (event: ScanProgressEvent) => void
 ): Promise<{ cancelled: boolean; result?: ScanResult }> {
   const unlisten = onProgress
     ? await tauriListen<ScanProgressEvent>('scan-progress', onProgress)
     : () => {};
   try {
-    const cmd = mode === 'zip' ? 'pick_and_scan_zip' : 'pick_and_scan_save';
+    const cmd =
+      mode === 'zip'
+        ? 'pick_and_scan_zip'
+        : mode === 'sims3-folder'
+          ? 'pick_and_scan_sims3_save'
+          : 'pick_and_scan_save';
     const res = await tauriInvoke<ScanResult | null>(cmd);
     if (!res) {
       return { cancelled: true };

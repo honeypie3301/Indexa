@@ -14,8 +14,10 @@ import {
   X,
 } from 'lucide-react';
 import { SharpCheckbox, SharpSelect, type SelectOption } from './Controls';
+import { GameDialPicker } from './GameDialPicker';
 import { ReportDocument, type PreviewTone } from './ReportDocument';
 import { isTauriApp } from '../desktopBridge';
+import { GAME_REGISTRY, getGameDefinition, type GameId } from '../games';
 import type { RecentWorldRecord } from '../recentWorlds';
 import type { DiscoveredWorld } from '../saveDiscovery';
 import { captureDataTransferResolver, type DroppedSavePayload } from '../scanner/dropEntries';
@@ -32,6 +34,8 @@ type BucketFilter = 'all' | ModBucket;
 type BatchFormat = 'markdown' | 'json' | 'csv';
 
 interface WorkspaceViewProps {
+  activeGame: GameId;
+  onChangeGame: (game: GameId) => void;
   status: ScanProgressEvent['stage'];
   progress: ScanProgressEvent;
   metadata: ScanMetadata | null;
@@ -89,6 +93,8 @@ const BUCKET_SHORT_LABEL: Record<ModBucket, string> = {
 };
 
 export function WorkspaceView({
+  activeGame,
+  onChangeGame,
   status,
   progress,
   metadata,
@@ -123,6 +129,7 @@ export function WorkspaceView({
   onReResolve,
   onModRowContextMenu,
 }: WorkspaceViewProps) {
+  const gameDef = getGameDefinition(activeGame);
   const [search, setSearch] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [bucketFilter, setBucketFilter] = useState<BucketFilter>('all');
@@ -351,19 +358,13 @@ export function WorkspaceView({
       >
         <header className="border-b border-neutral-800 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 bg-black shrink-0">
           <div className="flex items-center gap-4 min-w-0">
-            {isTauriApp() ? (
-              <span className="font-editorial font-normal text-2xl leading-none text-white whitespace-nowrap shrink-0 select-none">
-                Indexa
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={onReturnLanding}
-                className="font-editorial font-normal text-2xl leading-none text-white hover:text-neutral-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Indexa
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={onReturnLanding}
+              className="font-editorial font-normal text-2xl leading-none text-white hover:text-neutral-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Indexa
+            </button>
             <div className="flex items-center gap-3 border-l border-neutral-800 pl-3">
               {!isTauriApp() ? (
                 <button
@@ -562,7 +563,7 @@ export function WorkspaceView({
                 <X className="w-3.5 h-3.5" strokeWidth={1.6} />
                 <span>Cancel Scan</span>
               </button>
-            ) : (
+            ) : metadata || gameDef.supportsDemo ? (
               <button
                 type="button"
                 onClick={metadata ? onReResolve : onRunDemo}
@@ -571,7 +572,7 @@ export function WorkspaceView({
                 <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.6} />
                 <span>{metadata ? 'Re-resolve' : 'Demo World'}</span>
               </button>
-            )}
+            ) : null}
             <button
               type="button"
               onClick={onPickFolder}
@@ -683,7 +684,9 @@ export function WorkspaceView({
                   <p className="text-xs text-neutral-500">
                     {metadata
                       ? 'No mods match your search or bucket filter.'
-                      : 'Load a save folder, .zip archive, or Demo World to inspect detected mods.'}
+                      : gameDef.supportsDemo
+                        ? 'Load a save folder, .zip archive, or Demo World to inspect detected mods.'
+                        : 'Load a save folder to inspect detected mods and CC.'}
                   </p>
                   {metadata ? (
                     <button
@@ -697,7 +700,7 @@ export function WorkspaceView({
                     >
                       Clear Filters
                     </button>
-                  ) : (
+                  ) : gameDef.supportsDemo ? (
                     <button
                       type="button"
                       onClick={onRunDemo}
@@ -705,7 +708,7 @@ export function WorkspaceView({
                     >
                       Load Demo World
                     </button>
-                  )}
+                  ) : null}
                 </div>
               ) : (
                 visibleMods.map((mod) => {
@@ -837,25 +840,39 @@ export function WorkspaceView({
               <div className="relative flex-1 flex flex-col items-center justify-center p-8 text-center bg-black overflow-y-auto">
                 <div className="pointer-events-none absolute inset-0 bg-quota-pattern opacity-60" />
                 <div className="relative z-10 w-full max-w-md space-y-4 my-auto">
-                  <h2 className="font-editorial font-normal text-3xl sm:text-4xl tracking-[-0.02em] text-white">
-                    {errorMessage ? 'Unable to Read Save' : 'Drop a Minecraft Save'}
-                  </h2>
-                  <p className="text-xs sm:text-sm leading-relaxed text-neutral-400">
+                  <h2 className="font-editorial font-normal text-3xl sm:text-4xl tracking-[-0.02em] text-white inline-flex items-center justify-center gap-2 flex-wrap">
                     {errorMessage ? (
-                      errorMessage
+                      'Unable to Read Save'
                     ) : (
                       <>
-                        Drop a Java 1.13+ world folder or <code className="font-mono text-neutral-200">.zip</code> archive to parse <code className="font-mono text-neutral-200">level.dat</code>, <code className="font-mono text-neutral-200">data/*.dat</code>, and Anvil <code className="font-mono text-neutral-200">.mca</code> chunks locally.
+                        <span>Drop a</span>
+                        <GameDialPicker
+                          games={GAME_REGISTRY}
+                          value={activeGame}
+                          onChange={onChangeGame}
+                        />
+                        <span>Save</span>
                       </>
                     )}
+                  </h2>
+                  <p className="text-xs sm:text-sm leading-relaxed text-neutral-400">
+                    {errorMessage ? errorMessage : gameDef.emptySubtitle}
                   </p>
+                  {!errorMessage && gameDef.warningNote ? (
+                    <div className="border border-neutral-800 bg-neutral-950 px-3 py-2 text-left text-[11px] leading-relaxed text-neutral-400">
+                      <span className="font-mono uppercase tracking-[0.08em] text-neutral-300 mr-1.5">
+                        Note:
+                      </span>
+                      {gameDef.warningNote}
+                    </div>
+                  ) : null}
                   <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                     <button
                       type="button"
                       onClick={onPickFolder}
                       className="h-9 px-4 border border-white bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors cursor-pointer"
                     >
-                      Browse Folder
+                      {gameDef.browseLabel}
                     </button>
                     <button
                       type="button"
@@ -871,13 +888,15 @@ export function WorkspaceView({
                     >
                       Import .zip
                     </button>
-                    <button
-                      type="button"
-                      onClick={onRunDemo}
-                      className="h-9 px-3.5 border border-neutral-800 bg-black text-neutral-200 text-xs hover:border-neutral-500 hover:text-white transition-colors cursor-pointer"
-                    >
-                      Demo World
-                    </button>
+                    {gameDef.supportsDemo ? (
+                      <button
+                        type="button"
+                        onClick={onRunDemo}
+                        className="h-9 px-3.5 border border-neutral-800 bg-black text-neutral-200 text-xs hover:border-neutral-500 hover:text-white transition-colors cursor-pointer"
+                      >
+                        Demo World
+                      </button>
+                    ) : null}
                   </div>
                   {discoveredWorlds.length > 0 ? (
                     <div className="pt-3 w-full text-left">

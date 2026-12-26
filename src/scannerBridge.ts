@@ -35,6 +35,12 @@ export async function pickAndScanNativeZip(
   return tauriPickAndScan('zip', options.onProgress);
 }
 
+export async function pickAndScanNativeSims3(
+  options: ScannerBridgeOptions = {}
+): Promise<{ cancelled: boolean; result?: ScanResult }> {
+  return tauriPickAndScan('sims3-folder', options.onProgress);
+}
+
 export async function scanSaveEntries(
   entries: SaveFileEntry[],
   options: ScannerBridgeOptions = {}

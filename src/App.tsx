@@ -10,6 +10,7 @@ import type { RecentWorldRecord } from './recentWorlds';
 import type { DiscoveredWorld } from './saveDiscovery';
 import type { DroppedSavePayload } from './scanner/dropEntries';
 import { isTauriApp, openExternalUrl } from './desktopBridge';
+import type { GameId } from './games';
 import { isDesktopBridge } from './scannerBridge';
 import type { ResolvedMod } from './types';
 import { useSaveScanner } from './useSaveScanner';
@@ -17,6 +18,19 @@ import { useSaveScanner } from './useSaveScanner';
 type Route = 'landing' | 'app';
 
 const TONE_STORAGE_KEY = 'indexa_preview_tone';
+const GAME_STORAGE_KEY = 'indexa_active_game';
+
+function readInitialGame(): GameId {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(GAME_STORAGE_KEY);
+      if (saved === 'sims3') return 'sims3';
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'minecraft';
+}
 
 function readInitialTone(): PreviewTone {
   try {
@@ -46,6 +60,7 @@ function setReactInputValue(el: HTMLInputElement, value: string): void {
 
 export default function App() {
   const [route, setRoute] = useState<Route>(readInitialRoute);
+  const [activeGame, setActiveGame] = useState<GameId>(readInitialGame);
   const [tone, setTone] = useState<PreviewTone>(readInitialTone);
   const [hideClientOnly, setHideClientOnly] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -78,6 +93,7 @@ export default function App() {
     startScan,
     reResolve,
     cancelScan,
+    reset,
   } = useSaveScanner();
 
   useEffect(() => {
@@ -87,6 +103,16 @@ export default function App() {
       folderInput.setAttribute('directory', '');
     }
   }, []);
+
+  useEffect(() => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(GAME_STORAGE_KEY, activeGame);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [activeGame]);
 
   useEffect(() => {
     try {
@@ -152,11 +178,11 @@ export default function App() {
     if (isDesktopBridge()) {
       setSelectedIds(new Set());
       setFocusedModId(null);
-      void startScan({ kind: 'native' });
+      void startScan({ kind: activeGame === 'sims3' ? 'native-sims3' : 'native' });
       return;
     }
     folderInputRef.current?.click();
-  }, [startScan]);
+  }, [startScan, activeGame]);
 
   const handlePickZip = useCallback(() => {
     if (isTauriApp()) {
@@ -456,6 +482,8 @@ export default function App() {
         />
       ) : (
         <WorkspaceView
+          activeGame={activeGame}
+          onChangeGame={setActiveGame}
           status={status}
           progress={progress}
           metadata={scanResult?.metadata ?? null}
@@ -471,7 +499,15 @@ export default function App() {
           onSetSelectedIds={setSelectedIds}
           focusedModId={focusedModId}
           onFocusMod={setFocusedModId}
-          onReturnLanding={() => navigate('landing')}
+          onReturnLanding={() => {
+            if (isTauriApp()) {
+              setSelectedIds(new Set());
+              setFocusedModId(null);
+              reset();
+            } else {
+              navigate('landing');
+            }
+          }}
           onOpenDesktopInfo={() => setDesktopInfoOpen(true)}
           onOpenProxySettings={() => setProxyOpen(true)}
           onRunDemo={handleRunDemo}
