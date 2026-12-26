@@ -429,7 +429,7 @@ fn read_dbpf_index_tgis(path: &Path) -> Vec<(u32, u32, u32, u32)> {
         return Vec::new();
     }
     let flags = u32::from_le_bytes(flags_buf);
-    let mut read_u32 = |f: &mut File| -> Option<u32> {
+    let read_u32 = |f: &mut File| -> Option<u32> {
         let mut b = [0u8; 4];
         f.read_exact(&mut b).ok()?;
         Some(u32::from_le_bytes(b))
@@ -510,14 +510,60 @@ fn build_official_tgi_set(install_dir: &Path) -> HashSet<(u32, u32, u32, u32)> {
 
 struct UserModIndex {
     tgi_to_pkg: HashMap<(u32, u32, u32, u32), String>,
+    inst_to_pkg: HashMap<u64, String>,
+    inst_bloom: Vec<u64>, // 1M-bit fast filter (128 KB) to reject non-matching bytes in O(1)
     package_count: usize,
     dbc_count: usize,
     ebc_count: usize,
     world_count: usize,
 }
 
-fn build_user_mod_index(user_dir: &Path) -> UserModIndex {
+impl UserModIndex {
+    #[inline]
+    fn bloom_set(bloom: &mut [u64], v: u64) {
+        let idx = (v as usize) & 0xF_FFFF;
+        bloom[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    fn bloom_maybe(&self, v: u64) -> bool {
+        let idx = (v as usize) & 0xF_FFFF;
+        (self.inst_bloom[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+}
+
+fn is_placed_cc_type(type_id: u32) -> bool {
+    matches!(
+        type_id,
+        0x319E4F1D | 0x02DC343F | 0x034AEECB | 0x025ED6F4
+    )
+}
+
+fn build_user_mod_index(
+    user_dir: &Path,
+    official_tgis: &HashSet<(u32, u32, u32, u32)>,
+) -> UserModIndex {
+    let mut official_insts: HashSet<u64> = HashSet::with_capacity(official_tgis.len());
+    for &(_, _, h, l) in official_tgis {
+        official_insts.insert(((h as u64) << 32) | (l as u64));
+    }
+
     let mut tgi_to_pkg: HashMap<(u32, u32, u32, u32), String> = HashMap::new();
+    let mut inst_to_pkg: HashMap<u64, String> = HashMap::new();
+    let mut inst_bloom: Vec<u64> = vec![0u64; 16_384];
+
+    let mut record_entry = |tgi: (u32, u32, u32, u32), label: &str| {
+        tgi_to_pkg.entry(tgi).or_insert_with(|| label.to_string());
+        if is_placed_cc_type(tgi.0) && !official_tgis.contains(&tgi) {
+            let inst = ((tgi.2 as u64) << 32) | (tgi.3 as u64);
+            // Ignore trivial zero/small IDs that occur everywhere in binary files
+            if inst > 0xFFFF_FFFF && !official_insts.contains(&inst) {
+                UserModIndex::bloom_set(&mut inst_bloom, inst);
+                inst_to_pkg.entry(inst).or_insert_with(|| label.to_string());
+            }
+        }
+    };
+
     let mut pkg_files = Vec::new();
     let mods_dir = user_dir.join("Mods").join("Packages");
     if mods_dir.is_dir() {
@@ -531,7 +577,7 @@ fn build_user_mod_index(user_dir: &Path) -> UserModIndex {
             .to_string_lossy()
             .replace('\\', "/");
         for tgi in read_dbpf_index_tgis(&fp) {
-            tgi_to_pkg.entry(tgi).or_insert_with(|| label.clone());
+            record_entry(tgi, &label);
         }
     }
 
@@ -564,7 +610,7 @@ fn build_user_mod_index(user_dir: &Path) -> UserModIndex {
             format!("Sims3Pack CC ({fname})")
         };
         for tgi in read_dbpf_index_tgis(&fp) {
-            tgi_to_pkg.entry(tgi).or_insert_with(|| label.clone());
+            record_entry(tgi, &label);
         }
     }
 
@@ -577,10 +623,52 @@ fn build_user_mod_index(user_dir: &Path) -> UserModIndex {
 
     UserModIndex {
         tgi_to_pkg,
+        inst_to_pkg,
+        inst_bloom,
         package_count,
         dbc_count,
         ebc_count,
         world_count,
+    }
+}
+
+/// Fast bloom-filtered scan for placed CC object/CAS 64-bit Instance IDs inside lot/Sim payloads.
+fn scan_placed_cc_instances(
+    data: &[u8],
+    location: &str,
+    user_index: &UserModIndex,
+    collector: &mut Sims3Collector,
+) {
+    if user_index.inst_to_pkg.is_empty() || data.len() < 8 {
+        return;
+    }
+    let mut seen_insts: HashSet<u64> = HashSet::new();
+    let len = data.len();
+    let mut i = 0;
+    while i + 8 <= len {
+        let v = u64::from_le_bytes([
+            data[i],
+            data[i + 1],
+            data[i + 2],
+            data[i + 3],
+            data[i + 4],
+            data[i + 5],
+            data[i + 6],
+            data[i + 7],
+        ]);
+        if user_index.bloom_maybe(v) {
+            if let Some(pkg) = user_index.inst_to_pkg.get(&v) {
+                if seen_insts.insert(v) {
+                    collector.add(
+                        pkg.clone(),
+                        "placed CC object",
+                        location,
+                        format!("0x{v:016X}"),
+                    );
+                }
+            }
+        }
+        i += 4;
     }
 }
 
@@ -825,7 +913,7 @@ fn scan_dbpf_file(
     let mut seen_bytes = 0usize;
     let max_total_bytes = 96 * 1024 * 1024usize;
 
-    for e in entries.iter().take(4_000) {
+    for e in &entries {
         if seen_bytes > max_total_bytes {
             break;
         }
@@ -841,24 +929,28 @@ fn scan_dbpf_file(
             if let Some(decoded) = decompress_refpack(&raw_buf) {
                 extract_script_mod_hits(&decoded, location, collector);
                 extract_cc_object_names(&decoded, location, collector);
+                scan_placed_cc_instances(&decoded, location, user_index, collector);
             } else {
                 extract_script_mod_hits(&raw_buf, location, collector);
                 extract_cc_object_names(&raw_buf, location, collector);
+                scan_placed_cc_instances(&raw_buf, location, user_index, collector);
             }
         } else {
             extract_script_mod_hits(&raw_buf, location, collector);
             extract_cc_object_names(&raw_buf, location, collector);
+            scan_placed_cc_instances(&raw_buf, location, user_index, collector);
         }
         let _ = (e.type_id, e.group, e.inst_hi, e.inst_lo);
     }
 
-    // Also do a fast raw streaming pass on large containers (.nhd / TravelDB) so no NRaas / script mod trace is ever missed
+    // Also do a fast raw streaming pass on large containers (.nhd / TravelDB) so no NRaas / script mod / placed CC trace is ever missed
     if let Ok(len) = file.metadata().map(|m| m.len()) {
         if len <= 220 * 1024 * 1024 && file.seek(SeekFrom::Start(0)).is_ok() {
             let mut full = Vec::new();
             if file.read_to_end(&mut full).is_ok() {
                 extract_script_mod_hits(&full, location, collector);
                 extract_cc_object_names(&full, location, collector);
+                scan_placed_cc_instances(&full, location, user_index, collector);
             }
         }
     }
@@ -930,10 +1022,12 @@ pub fn scan_sims3_path(
             chunks_scanned: 0,
             elapsed_ms: started.elapsed().as_millis(),
         });
-        build_user_mod_index(udir)
+        build_user_mod_index(udir, &official_tgis)
     } else {
         UserModIndex {
             tgi_to_pkg: HashMap::new(),
+            inst_to_pkg: HashMap::new(),
+            inst_bloom: vec![0u64; 16_384],
             package_count: 0,
             dbc_count: 0,
             ebc_count: 0,

@@ -127,7 +127,7 @@ fn map_source(raw: &str) -> &'static str {
         "chunk attachments" => "block_entity_component",
         "entities/" => "entity_data",
         "poi/" => "poi_data",
-        "script mod" | "script assembly" | "DBPF resource" | "package ref" | "world file" | "CC object" | "CC CAS part" | "CC outfit" | "CC texture" | "installed CC/mod" => "global_data_dat",
+        "script mod" | "script assembly" | "DBPF resource" | "package ref" | "world file" | "CC object" | "CC CAS part" | "CC outfit" | "CC texture" | "installed CC/mod" | "placed CC object" => "global_data_dat",
         _ => "global_data_dat",
     }
 }
